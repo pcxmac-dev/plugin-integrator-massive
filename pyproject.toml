@@ -8,6 +8,8 @@ version = "0.3.1"  # the plugin's own release (CHANGELOG.md; on release/0.2.0 wi
 description = "Massive (massive.com) for Liminal: stocks, indices, currencies, crypto and futures on its API, with its headlines."
 readme = "README.md"
 requires-python = ">=3.10"
+# licence: 0BSD (LICENSE, LICENSE.md; D21). No PEP 639 `license` field: it needs setuptools >= 77, and this
+# build asks setuptools >= 68
 # the library it plugs into (plugin API 2.2, the API cards: liminal-libs 1.49.0); which app releases can load it is
 # the plugin API the plugin declares (PLUGIN.api, checked when the app loads it), not this line
 dependencies = ["liminal-libs>=1.49.0"]
