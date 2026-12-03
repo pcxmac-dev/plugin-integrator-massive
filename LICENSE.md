@@ -23,7 +23,7 @@ Declared in `pyproject.toml`: only `liminal-libs`, and `pytest` for the tests.
 - `liminal-libs` (>= 1.49.0): Liminal's own library, 0BSD under the same decision (D21); its own LICENSE.md lists what it brings in (pandas, numpy, requests and others).
 - `requests` (Apache-2.0): imported directly by `src/plugin_integrator_massive/client.py`, but not declared here; it arrives through `liminal-libs`, with its own dependencies charset-normalizer (MIT), idna (BSD-3-Clause), urllib3 (MIT) and certifi (MPL-2.0).
 - `pytest` (>= 8, MIT): the `dev` extra, for the tests only.
-- The CI workflow (`.github/workflows/ci.yml`) uses GitHub's `actions/checkout@v4` and `actions/setup-python@v5`: build-time only, never shipped; their licence is UNKNOWN (to check).
+- The CI workflow (`.github/workflows/ci.yml`) uses GitHub's `actions/checkout@v4` and `actions/setup-python@v5`: build-time only, never shipped; both are MIT-licensed.
 
 The packages above are notice-only (MIT, BSD, Apache-2.0): whoever redistributes them keeps their licence and copyright notices. Nothing here ships any of them; pip installs them. The exception is certifi (MPL-2.0, file-level copyleft), which comes with requests: unmodified and installed by pip it asks nothing; whoever ships its files ships them with the MPL-2.0 text and says where their source is, and whoever changes them publishes those files under the MPL-2.0.
 
