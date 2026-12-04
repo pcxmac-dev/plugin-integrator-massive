@@ -120,7 +120,8 @@ show this session (the delay and 5 minutes): the US index session (09:30-16:00 E
 
 Each measured class has a data row on the Plugins view: "indices data: real time" (or "15 min delayed", "futures
 data: 10 min delayed"), which signal decided (the timestamps, or Massive's `timeframe` for indices when the stamps
-could not; a disagreement is named and the timestamps win) and when it was measured ("measured 2026-12-03 15:42 UTC
+could not; a disagreement is named: stamps 15 minutes late beside REAL-TIME win, while a fresh stamp beside DELAYED
+is "kept as delayed", since DELAYED is Massive's own word and `last_updated` may be the record's refresh) and when it was measured ("measured 2026-12-03 15:42 UTC
 (10:42 ET)"). An index plan nothing decided keeps the last scan's finding, and its row says "waiting for the session"
 with when it opens: the weekly scan can fall on a weekend again, so the app's hourly sync asks the plugin's `recheck`
 between weekly scans (liminal-charts' `_scan`), which asks that class alone (the index or futures snapshot, one

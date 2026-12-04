@@ -18,12 +18,15 @@ Date header). No request more: the futures snapshot asks for ES's front and next
 (`ticker.any_of`, `limit` 4; asked by product alone, the first by name was a back month), and the trades probe takes
 the most recently traded of them.
 
-Indices: the stamps decide when they can (real time `advanced`, delayed `starter` with `advanced` alike), else
-Massive's `timeframe` (`DELAYED`, `REAL-TIME`), else the class is undecided and keeps the last finding (`scan_keeps`;
+Indices: Massive's `timeframe` `DELAYED` is `starter` (with `advanced` alike) whatever the stamps say: it is
+Massive's own word on the entitlement, while a fresh `last_updated` beside it may be the record's refresh rather than
+the delayed value's time, so the stamps never make it real time (the review's finding: one way only). Otherwise the
+stamps decide when they can (real time `advanced`, delayed `starter` with `advanced` alike; they may downgrade a
+`REAL-TIME` answer), else the timeframe `REAL-TIME` (`advanced`), else the class is undecided and keeps the last finding (`scan_keeps`;
 an answer without a timeframe was `starter` until now, though Advanced answers alike). Futures: the plan is still its
 history and trades; the stamps say how fresh its data comes, and a delayed Advanced plan says the CME agreements are
 not signed. Each measured class has a data row: what it is, which signal decided (a disagreement with the timeframe is
-named; the timestamps win) and when it was measured. A class waiting for its session is asked again by `recheck`, which
+named: stamps 15 minutes late beside REAL-TIME win, a fresh stamp beside DELAYED is "kept as delayed") and when it was measured. A class waiting for its session is asked again by `recheck`, which
 the app's hourly sync calls between its weekly scans (liminal-charts' `_scan`, the same change): that class alone,
 one request, once its session can tell, never again once it has, kept at the weekly scan's time. `PLAN_NOTE` and the
 README say so.
@@ -32,7 +35,7 @@ Tests (tests/test_timing.py, stand-in answers, the clock set): stamps in every u
 minutes (between), 2 hours (stale); a stamp 30 s and 5 minutes ahead and this PC's clock 3 minutes off Massive's;
 closed on a Saturday, on Thanksgiving, after the next day's 13:00 early close, 5 minutes after the open, and on a
 closure only the calendar's official schedules know; CME's evening session, daily halt and Christmas; the timeframe
-agreeing, disagreeing and deciding alone; the futures delay from the most recently traded contract; the recheck
+agreeing, disagreeing both ways (DELAYED with a 3 s old stamp stays Starter) and deciding alone; the futures delay from the most recently traded contract; the recheck
 (nothing asked while closed or too early, one request at the session, never again, a failing one not repeated).
 They fail with the stamp comparison undone.
 

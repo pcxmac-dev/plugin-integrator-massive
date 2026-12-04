@@ -137,16 +137,21 @@ REACH = {"day_3y": "stock daily bars 3 years back (Starter and up)",
 
 def index_tier_for(reach: dict, timed: Timing | None = None) -> str | None:
     """The Indices plan I:SPX's snapshot names (MassiveSource.index_reach): refused, or its result not entitled,
-    Basic (no snapshot there). Else how fresh its value is (0.4.1): by its timestamp when that decided (`timed`:
-    timing.judge, while the index session is open), else by Massive's `timeframe`: real time Advanced, delayed
-    Starter (or Advanced without the exchange agreements signed: its data is delayed alike). Answered with neither
-    deciding (no timeframe said, the market closed or the stamp telling nothing), no result or NOT_FOUND: undecided
-    (None; until 0.4.1 an answer without a timeframe was Starter, though Advanced answers alike)."""
+    Basic (no snapshot there). Massive's `timeframe` DELAYED is Starter (or Advanced without the exchange agreements
+    signed: its data is delayed alike) whatever the stamps say: Massive's own word on the entitlement, while
+    `last_updated` may be when the record was refreshed rather than the delayed value's time, so a fresh stamp beside
+    DELAYED never makes it real time (one way only). Else how fresh its value is (0.4.1): by its timestamp when that
+    decided (`timed`: timing.judge, while the index session is open; it may downgrade a REAL-TIME answer), else by
+    the timeframe REAL-TIME: Advanced. Answered with neither deciding (no timeframe said, the market closed or the
+    stamp telling nothing), no result or NOT_FOUND: undecided (None; until 0.4.1 an answer without a timeframe was
+    Starter, though Advanced answers alike)."""
     said = reach.get("index_snapshot")
     if said in ("NOT_AUTHORIZED", "NOT_ENTITLED"):
         return "free"
     if said is None or said == "NOT_FOUND":
         return None
+    if said == "DELAYED":
+        return "starter"  # never upgraded by a fresh stamp (see above)
     if timed is not None and timed.decided:
         return "advanced" if timed.verdict == REAL_TIME else "starter"
     if said == "REAL-TIME":
@@ -202,7 +207,8 @@ PLAN_NOTE = ("every asset class's plan is probed (stocks 7 requests, indices 1, 
              "keeps the last scan's finding. Real time or delayed is read from the newest data's timestamps in the "
              "same answers (I:SPX's value, ES's last trade and quote) against the scan's clock, only while that "
              "market's session is open by the app's calendar (holidays and early closes included); for indices "
-             "Massive's own timeframe (DELAYED, REAL-TIME) decides when the stamps cannot. Outside the session an "
+             "Massive's own timeframe (DELAYED, REAL-TIME) decides when the stamps cannot, and a DELAYED is never "
+             "made real time by a fresh stamp. Outside the session an "
              "index plan nothing else decided keeps the last finding, and the hourly sync measures it again once the "
              "session has run long enough (one request). Real time needs Massive's exchange agreements signed in its "
              "dashboard too: without them an index plan answers DELAYED, and the scan finds that; a futures Advanced "
@@ -527,12 +533,16 @@ def _data_row(asset: str, label: str, said: Mapping, timed: Timing, name: str | 
     frame = said.get("index_snapshot") if asset == "index" else None
     frame = frame if frame in ("REAL-TIME", "DELAYED") else None
     frame_says = None if frame is None else REAL_TIME if frame == "REAL-TIME" else DELAYED
+    if timed.decided and frame_says == DELAYED and timed.verdict == REAL_TIME:  # one way only: DELAYED stands
+        return (f"{label} data: {_fresh(asset, DELAYED)}", True,
+                f"{again}Massive's timeframe (DELAYED) decided; the stamp looks real time, kept as delayed (a fresh "
+                f"last_updated beside DELAYED may be the record's refresh, not the value's time): {measured}")
     if timed.decided:
         signal = "the timestamps decided"
         if asset == "index":
             signal += ("; Massive's answer named no timeframe" if frame is None else
                        f"; Massive's timeframe ({frame}) agrees" if frame_says == timed.verdict else
-                       f"; Massive's timeframe said {frame}, the timestamps win")
+                       f"; Massive's timeframe said {frame}, the timestamps win (they may only make it delayed)")
         what = f"{label} data: {_fresh(asset, timed.verdict)}"
         if asset == "future":
             signal += _futures_against_plan(timed.verdict, name)

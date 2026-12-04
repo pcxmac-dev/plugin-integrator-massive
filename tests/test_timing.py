@@ -161,6 +161,21 @@ def test_an_index_stamp_15_minutes_old_is_starter_whatever_the_timeframe_says():
     assert "its data is delayed alike" in _rows(found)["indices plan: starter"][1]
 
 
+def test_a_fresh_stamp_never_makes_a_delayed_timeframe_real_time():
+    """Fails if the stamps may overrule Massive's DELAYED (one way only): a Starter key (or Advanced without the
+    exchange agreements) whose last_updated is the record's refresh, seconds old, stays delayed, never Advanced."""
+    found, _ = _scan(OPEN, index_answer(OPEN - timedelta(seconds=3), "DELAYED"))
+    assert found.plan["MASSIVE_TIER_INDICES"] == "starter" and found.alike["MASSIVE_TIER_INDICES"] == ("advanced",)
+    rows = _rows(found)
+    assert "indices data: real time" not in rows
+    ok, detail = rows["indices data: 15 min delayed"]
+    assert ok and detail.startswith("Massive's timeframe (DELAYED) decided; the stamp looks real time, kept as delayed")
+    assert "the newest stamp is 3 s old" in detail and "its data is delayed alike" in rows["indices plan: starter"][1]
+    assert massive.index_tier_for({"index_snapshot": "DELAYED"},
+                                  judge("index", ns(OPEN - timedelta(seconds=3)), OPEN, timedelta(minutes=15))) \
+        == "starter"
+
+
 def test_a_closed_market_leaves_the_index_to_its_timeframe_or_undecided():
     found, _ = _scan(SATURDAY, index_answer(SATURDAY - timedelta(hours=26), "REAL-TIME"))
     assert found.plan["MASSIVE_TIER_INDICES"] == "advanced"  # Massive's timeframe decided
