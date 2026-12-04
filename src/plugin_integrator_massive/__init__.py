@@ -15,6 +15,10 @@ Its scan finds every asset class's plan from what the key may ask for (0.4.0): t
 (MassiveSource.plan_reach, seven requests) and each other class's (index_reach, fx_reach, crypto_reach,
 future_reach: one to three requests each), and sets MASSIVE_TIER and each MASSIVE_TIER_<CLASS> where you
 have not. Each class has its own plans (CLASS_TIERS: Massive's names, history and delays for that class).
+Whether indices and futures come in real time or delayed it reads from the newest data's timestamps in the same
+answers, compared with its own clock while the market is open by the app's calendar (0.4.1: timing.py; Massive's own
+`timeframe` beside them for indices); a class it could not measure because its market was closed is measured again by
+`recheck`, one request, once the hourly sync finds that market open.
 
 Its headlines are a publisher in this plugin (PUBLISHER, part_of="massive": a section of Massive's
 page in the Plugins view, never a plugin of their own; read by the app's publications.py every 30
@@ -44,7 +48,7 @@ Settings (user environment variables; the key is only ever read from the environ
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Mapping
 
 from liminal_libs.config import ConfigError, Tier, asset_tier
@@ -53,8 +57,10 @@ from liminal_libs.freshness import Delay
 from liminal_libs.sources.publisher import Feed, Policy, PublisherPlugin
 from liminal_libs.sources.registry import (MAIN, Database, FeedPlugin, KeyVar, MachineLedger, RateLimiter, Scanned, limiter,
                                           machine_caps, minute_window)
+from . import timing
 from .apis import APIS, KEYS
 from .client import BASE_URL, FUTURE_DEPTH, FX_DEPTH, PAGE_LIMIT, MassiveClient, MassiveSource
+from .timing import DELAYED, REAL_TIME, WAITING, Timing, judge
 
 ASSETS = ("stock", "index", "fx", "crypto", "future")  # its asset classes, each on a plan of its own
 KEY = "MASSIVE_API_KEY"
@@ -129,16 +135,23 @@ REACH = {"day_3y": "stock daily bars 3 years back (Starter and up)",
          "quotes": "stock quotes (Advanced)"}
 
 
-def index_tier_for(reach: dict) -> str | None:
+def index_tier_for(reach: dict, timed: Timing | None = None) -> str | None:
     """The Indices plan I:SPX's snapshot names (MassiveSource.index_reach): refused, or its result not entitled,
-    Basic (no snapshot there); DELAYED Starter (or Advanced without the exchange agreements signed); REAL-TIME
-    Advanced; answered without a timeframe, Starter at least; no result or NOT_FOUND: undecided (None)."""
+    Basic (no snapshot there). Else how fresh its value is (0.4.1): by its timestamp when that decided (`timed`:
+    timing.judge, while the index session is open), else by Massive's `timeframe`: real time Advanced, delayed
+    Starter (or Advanced without the exchange agreements signed: its data is delayed alike). Answered with neither
+    deciding (no timeframe said, the market closed or the stamp telling nothing), no result or NOT_FOUND: undecided
+    (None; until 0.4.1 an answer without a timeframe was Starter, though Advanced answers alike)."""
     said = reach.get("index_snapshot")
     if said in ("NOT_AUTHORIZED", "NOT_ENTITLED"):
         return "free"
+    if said is None or said == "NOT_FOUND":
+        return None
+    if timed is not None and timed.decided:
+        return "advanced" if timed.verdict == REAL_TIME else "starter"
     if said == "REAL-TIME":
         return "advanced"
-    if said in ("DELAYED", "OK"):
+    if said == "DELAYED":
         return "starter"
     return None
 
@@ -186,14 +199,28 @@ CLASS_PROBES = (  # (asset, its plan variable, the source's probe, the finding, 
 PLAN_NOTE = ("every asset class's plan is probed (stocks 7 requests, indices 1, currencies 1, crypto 1, futures 1 to "
              "3: 11 to 13 a scan), and each found is used where you have not set its variable. A free class is held "
              "to 5 requests a minute, a paid one to none (MASSIVE_RPM caps them all). A class the scan cannot decide "
-             "keeps the last scan's finding. Real time needs Massive's exchange agreements signed in its dashboard too: "
-             "without them an index plan answers DELAYED, and the scan finds that; the futures probes read history and "
-             "trades only, so a real-time futures plan without the CME agreements is still shown as real time")
+             "keeps the last scan's finding. Real time or delayed is read from the newest data's timestamps in the "
+             "same answers (I:SPX's value, ES's last trade and quote) against the scan's clock, only while that "
+             "market's session is open by the app's calendar (holidays and early closes included); for indices "
+             "Massive's own timeframe (DELAYED, REAL-TIME) decides when the stamps cannot. Outside the session an "
+             "index plan nothing else decided keeps the last finding, and the hourly sync measures it again once the "
+             "session has run long enough (one request). Real time needs Massive's exchange agreements signed in its "
+             "dashboard too: without them an index plan answers DELAYED, and the scan finds that; a futures Advanced "
+             "plan without the CME agreements is found by its stamps, while the market trades")
 # what an undecided class's row says (scan_keeps: the app keeps the last finding)
 UNDECIDED = "the last scan's finding stands (yours if you set it; free if there is neither)"
-# what a paid futures plan's row adds: the probes see history and trades, not how fresh the data is
-FUTURES_DELAY = ("; its delay is not probed: real time (Advanced) needs the CME agreements signed in Massive's "
-                 "dashboard, without them the data is delayed though shown as real time")
+# what a paid futures plan's row adds while its delay is not measured (0.4.0 said "not probed": now it is, by its stamps)
+FUTURES_DELAY = ("; its delay is not measured yet (the futures data row): real time (Advanced) needs the CME "
+                 "agreements signed in Massive's dashboard, without them the data is delayed though shown as real time")
+# How late each measured class's delayed plans publish (0.4.1: Indices Starter 15 minutes, Futures Starter and
+# Developer 10; MassivePlugin.delays), the delay its stamps are compared with
+MEASURED = {"index": timedelta(minutes=15), "future": timedelta(minutes=10)}
+# what a probe's answer carries besides its findings: its newest stamp and when it came (no row of their own)
+TIMING_KEYS = frozenset({"index_newest", "future_newest", "future_newest_of", "checked", "server"})
+# a class's data row while its market was closed (or open too briefly): `recheck` asks again once it can tell
+WAITING_ROW = "waiting for the session"
+NEXT_SESSION = ("the next scan during the session decides it: the hourly sync asks again, this class alone (one "
+                "request), once the session has run long enough, or the app's start, the weekly scan or Rescan")
 
 
 def _plan_detail(asset: str, tier: Tier) -> str:
@@ -377,23 +404,70 @@ class MassivePlugin(FeedPlugin):
             except SourceError as e:
                 rows.append((f"{label} plan: not decided", False, f"its probe failed ({e}); {UNDECIDED}"))
                 continue
-            rows += [_row(k, v) for k, v in said.items()]
-            name = tier_of(said)
-            if name is None:
-                rows.append((f"{label} plan: not decided", False, f"its answers name no plan; {UNDECIDED}"))
-                continue
-            plan[var] = name
-            detail = _plan_detail(asset, CLASS_TIERS[asset][name])
-            if asset == "index" and name == "starter":
-                alike[var] = ("advanced",)  # Advanced without the exchange agreements answers DELAYED too
-                detail += "; or Advanced without Massive's exchange agreements signed (they answer alike)"
-            if asset == "future" and name == "developer" and said.get(f"future_day_{FUTURE_DEPTH}y") is None:
-                alike[var] = ("advanced",)  # the old contract answered nothing: Developer at least
-                detail += f"; at least: the contract of {FUTURE_DEPTH} years back answered nothing"
-            if asset == "future" and name != "free":
-                detail += FUTURES_DELAY
-            rows.append((f"{label} plan: {name}", True, detail))
+            rows += [_row(k, v) for k, v in said.items() if k not in TIMING_KEYS]
+            timed = _timing(asset, said)
+            name = tier_of(said, timed) if asset == "index" else tier_of(said)
+            if timed is not None:
+                rows.append(_data_row(asset, label, said, timed, name))
+            rows.append(_plan_row(asset, var, label, said, timed, name, plan, alike))
         return Scanned(tuple(rows), plan, alike)
+
+    def recheck(self, source, last: Mapping | None) -> Scanned | None:
+        """The cheap rescan (0.4.1), asked by the app's hourly sync between its weekly scans (liminal-charts' _scan):
+        each class whose data row in the last scan (`last`: the kept scan, Scans.last) says it waited for its
+        session, now that the session has run long enough to tell (timing.decidable_from), asked again alone: the
+        index snapshot (one request; its plan found again) or the futures snapshot (one request; its delay, the plan
+        stands). The last scan with that class's rows replaced and its plan updated, or None when no class is due
+        (nothing is asked). A probe failing otherwise than by a refusal leaves the class not measured (no recheck
+        again before the next scan)."""
+        if not last or not last.get("results"):
+            return None
+        rows = [tuple(r) for r in last["results"]]
+        whats = {r[0] for r in rows}
+        plan = {k: str(v) for k, v in (last.get("plan") or {}).items()}
+        alike = {k: tuple(v) for k, v in (last.get("alike") or {}).items()}
+        now = _clock(source)
+        asked = False
+        for asset, var, probe, tier_of, label in CLASS_PROBES:
+            if asset not in MEASURED or f"{label} data: {WAITING_ROW}" not in whats:
+                continue
+            if timing.decidable_from(asset, now, MEASURED[asset]) != now:
+                continue  # still closed, or open too briefly: a later sync asks
+            asked = True
+            try:
+                said = source.index_reach() if asset == "index" else source.future_reach(snapshot_only=True)
+            except (RateLimited, Unauthorized):
+                raise
+            except SourceError as e:
+                new = [(f"{label} data: not measured", False, f"rechecked at the session: its probe failed ({e}); "
+                        "the next scan measures it again")]
+                rows = _replace(rows, lambda w: w.startswith(f"{label} data:"), new)
+                continue
+            timed = _timing(asset, said)
+            if asset == "index":
+                name = tier_of(said, timed)
+                new = [_row(k, v) for k, v in said.items() if k not in TIMING_KEYS]
+                if timed is not None:
+                    new.append(_data_row(asset, label, said, timed, name, rechecked=True))
+                found_plan, found_alike = {}, {}
+                new.append(_plan_row(asset, var, label, said, timed, name, found_plan, found_alike))
+                if name is not None:
+                    plan[var] = name
+                    alike.pop(var, None)
+                    alike.update(found_alike)
+                drop = {CLASS_REACH["index_snapshot"]} | ({f"{var}: last finding kept"} if name else set())
+                rows = _replace(rows, lambda w: w in drop or w.startswith((f"{label} plan:", f"{label} data:")), new)
+            else:
+                name = plan.get(var)
+                if timed is None:  # the snapshot refused now: the plan changed, the next scan finds it
+                    new = [(f"{label} data: not measured", False, "rechecked at the session: the futures snapshot was "
+                            "refused (403): the plan has changed; the next scan finds it")]
+                else:
+                    new = [_data_row(asset, label, said, timed, name, rechecked=True)]
+                rows = _replace(rows, lambda w: w.startswith(f"{label} data:"), new)
+        if not asked:
+            return None
+        return Scanned(tuple(rows), plan, {k: v for k, v in alike.items() if k in plan}, dict(last.get("limits") or {}))
 
     def has_keys(self, settings) -> bool:
         m = settings.plugin("massive")
@@ -414,6 +488,107 @@ class MassivePlugin(FeedPlugin):
 
 
 REFUSALS = ("NOT_AUTHORIZED", "NOT_ENTITLED", "NOT_FOUND")  # what the index snapshot says when it gives no value
+
+
+def _clock(source) -> datetime:
+    """The scan's clock: the source's (MassiveSource.clock), else this PC's."""
+    clock = getattr(source, "clock", None)
+    return clock() if callable(clock) else datetime.now(timezone.utc)
+
+
+def _timing(asset: str, said: Mapping) -> Timing | None:
+    """How fresh a measured class's answer shows its data (timing.judge: its newest stamp against when it came, while
+    its market is open), or None for a class not measured or an answer with no data (refused)."""
+    if asset == "index":
+        if said.get("index_snapshot") in (None, *REFUSALS):
+            return None
+        stamp = said.get("index_newest")
+    elif asset == "future":
+        if not said.get("future_snapshot"):
+            return None
+        stamp = said.get("future_newest")
+    else:
+        return None
+    return judge(asset, stamp, said.get("checked"), MEASURED[asset], server=said.get("server"))
+
+
+def _fresh(asset: str, verdict: str) -> str:
+    return "real time" if verdict == REAL_TIME else f"{timing._age(MEASURED[asset])} delayed"
+
+
+def _data_row(asset: str, label: str, said: Mapping, timed: Timing, name: str | None,
+              rechecked: bool = False) -> tuple[str, bool, str]:
+    """A measured class's data row: real time or delayed, which signal decided (the timestamps, or for indices
+    Massive's timeframe) and when it was measured; or waiting for the session (the next scan in it decides, and
+    `recheck` asks), or not measured."""
+    again = "rechecked at the session (one request): " if rechecked else ""
+    of = said.get("future_newest_of") if asset == "future" else "I:SPX's value (last_updated)"
+    measured = timed.why + (f"; {of}" if of and timed.lag is not None else "")
+    frame = said.get("index_snapshot") if asset == "index" else None
+    frame = frame if frame in ("REAL-TIME", "DELAYED") else None
+    frame_says = None if frame is None else REAL_TIME if frame == "REAL-TIME" else DELAYED
+    if timed.decided:
+        signal = "the timestamps decided"
+        if asset == "index":
+            signal += ("; Massive's answer named no timeframe" if frame is None else
+                       f"; Massive's timeframe ({frame}) agrees" if frame_says == timed.verdict else
+                       f"; Massive's timeframe said {frame}, the timestamps win")
+        what = f"{label} data: {_fresh(asset, timed.verdict)}"
+        if asset == "future":
+            signal += _futures_against_plan(timed.verdict, name)
+        return what, True, f"{again}{signal}: {measured}"
+    if frame_says is not None:
+        return (f"{label} data: {_fresh(asset, frame_says)}", True,
+                f"{again}Massive's timeframe ({frame}) decided; the timestamps did not: {measured}")
+    if timed.verdict == WAITING:
+        rest = NEXT_SESSION + ("; " + UNDECIDED if asset == "index" else "; the plan stands, its delay unmeasured")
+        return f"{label} data: {WAITING_ROW}", False, f"{again}{measured}; {rest}"
+    rest = UNDECIDED if asset == "index" else "the plan stands; the next scan measures it again"
+    return f"{label} data: not measured", False, f"{again}{measured}; {rest}"
+
+
+def _futures_against_plan(verdict: str, name: str | None) -> str:
+    """What a measured futures delay says of the plan found by its history and trades."""
+    if name == "advanced" and verdict == DELAYED:
+        return ("; delayed on Advanced: the CME agreements are not signed in Massive's dashboard (the plan's delays "
+                "say real time: its data comes 10 minutes late until they are)")
+    if name in ("starter", "developer") and verdict == REAL_TIME:
+        return f"; real time on {name.title()}, a delayed plan (a Business plan's, or Massive's terms changed)"
+    return f", as the {name} plan says" if name else ""
+
+
+def _plan_row(asset: str, var: str, label: str, said: Mapping, timed: Timing | None, name: str | None,
+              plan: dict, alike: dict) -> tuple[str, bool, str]:
+    """A class's plan row (and its finding into `plan`, `alike`), or its row saying the scan did not decide it."""
+    if name is None:
+        why = "its answers name no plan"
+        if asset == "index" and said.get("index_snapshot") not in (None, *REFUSALS):
+            why += " (the snapshot answered: Starter at least; Advanced if it is real time: the indices data row)"
+        return f"{label} plan: not decided", False, f"{why}; {UNDECIDED}"
+    plan[var] = name
+    detail = _plan_detail(asset, CLASS_TIERS[asset][name])
+    if asset == "index" and name == "starter":
+        alike[var] = ("advanced",)  # Advanced without the exchange agreements answers DELAYED too
+        detail += "; or Advanced without Massive's exchange agreements signed (its data is delayed alike)"
+    if asset == "future" and name == "developer" and said.get(f"future_day_{FUTURE_DEPTH}y") is None:
+        alike[var] = ("advanced",)  # the old contract answered nothing: Developer at least
+        detail += f"; at least: the contract of {FUTURE_DEPTH} years back answered nothing"
+    if asset == "future" and name != "free":
+        detail += (f"; measured {_fresh(asset, timed.verdict)} (the futures data row)" if timed and timed.decided
+                   else FUTURES_DELAY)
+    return f"{label} plan: {name}", True, detail
+
+
+def _replace(rows: list, drop, new: list) -> list:
+    """`rows` with those whose label `drop` picks replaced by `new`, where the first of them stood (else at the end,
+    before the limits row)."""
+    at = next((i for i, r in enumerate(rows) if drop(r[0])), None)
+    kept = [r for r in rows if not drop(r[0])]
+    if at is None:
+        at = len(kept) - 1 if kept and kept[-1][0] == "its server's rate limit" else len(kept)
+    else:
+        at = sum(1 for r in rows[:at] if not drop(r[0]))
+    return kept[:at] + list(new) + kept[at:]
 
 
 def _row(key: str, v) -> tuple[str, bool, str]:

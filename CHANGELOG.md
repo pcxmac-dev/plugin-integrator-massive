@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.4.1 (2026-12-04)
+
+Real time or delayed from the data's own timestamps (the user, 2026-12-03: "Find a way to compare or look at time
+stamps on data"; "If the exchange is open or closed, that's what matters for regular session"). 0.4.0 could not tell
+Indices Starter (15 minutes delayed) from Advanced (real time) when Massive's answer named no timeframe, and did not
+see the futures delay at all (Starter and Developer 10 minutes delayed, Advanced real time only with the CME
+agreements signed). The scan's answers carry when their newest data was made: I:SPX's `last_updated`, and ES's
+`last_trade`, `last_quote` and `last_minute` stamps. `timing.judge` compares the newest with the scan's own clock when
+the answer came (`MassiveSource.clock`), only while that market's regular session is open by the app's own calendar
+(`liminal_libs.freshness.CALENDAR`: the Fetcher's and the globe's, NYSE holidays and early closes, CME's sessions and
+holiday halts, and the official schedules it was given; never hours written here) and long enough after the open for
+a delayed plan to show this session: within 2 minutes is real time, the plan's delay (3 minutes under to 5 over) is
+delayed; anything else is undecided: closed or open too briefly ("waiting for the session"), a stale or in-between
+stamp, a stamp more than a minute ahead of the clock, or this PC's clock a minute or more off Massive's (the answer's
+Date header). No request more: the futures snapshot asks for ES's front and next contracts by name, both spellings
+(`ticker.any_of`, `limit` 4; asked by product alone, the first by name was a back month), and the trades probe takes
+the most recently traded of them.
+
+Indices: the stamps decide when they can (real time `advanced`, delayed `starter` with `advanced` alike), else
+Massive's `timeframe` (`DELAYED`, `REAL-TIME`), else the class is undecided and keeps the last finding (`scan_keeps`;
+an answer without a timeframe was `starter` until now, though Advanced answers alike). Futures: the plan is still its
+history and trades; the stamps say how fresh its data comes, and a delayed Advanced plan says the CME agreements are
+not signed. Each measured class has a data row: what it is, which signal decided (a disagreement with the timeframe is
+named; the timestamps win) and when it was measured. A class waiting for its session is asked again by `recheck`, which
+the app's hourly sync calls between its weekly scans (liminal-charts' `_scan`, the same change): that class alone,
+one request, once its session can tell, never again once it has, kept at the weekly scan's time. `PLAN_NOTE` and the
+README say so.
+
+Tests (tests/test_timing.py, stand-in answers, the clock set): stamps in every unit; real time, 15 minutes late, 7
+minutes (between), 2 hours (stale); a stamp 30 s and 5 minutes ahead and this PC's clock 3 minutes off Massive's;
+closed on a Saturday, on Thanksgiving, after the next day's 13:00 early close, 5 minutes after the open, and on a
+closure only the calendar's official schedules know; CME's evening session, daily halt and Christmas; the timeframe
+agreeing, disagreeing and deciding alone; the futures delay from the most recently traded contract; the recheck
+(nothing asked while closed or too early, one request at the session, never again, a failing one not repeated).
+They fail with the stamp comparison undone.
+
 ## 0.4.0 (2026-12-03)
 
 The scan checks every asset class's plan (the user, 2026-12-03, after changing their Massive subscriptions: "the

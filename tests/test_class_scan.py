@@ -108,7 +108,7 @@ def _rows(found) -> dict[str, tuple[bool, str]]:
 
 # -- each class's probes, one request each ---------------------------------------------------------------------------
 @pytest.mark.parametrize("said, plan", [("403", "free"), ("NOT_ENTITLED", "free"), ("DELAYED", "starter"),
-                                        ("REAL-TIME", "advanced"), ("OK", "starter")])
+                                        ("REAL-TIME", "advanced"), ("OK", None)])
 def test_the_index_snapshot_names_the_indices_plan(said, plan):
     src, session = _source(index(said))
     reach = src.index_reach()
@@ -151,7 +151,8 @@ def test_futures_probes_name_the_futures_plan_asking_only_what_is_still_open(pla
     reach = src.future_reach(today=TODAY)
     assert massive.future_tier_for(reach) == plan
     assert len(session.calls) == asked == src.requests_made  # a refusal settles it: nothing more is asked
-    assert session.calls[0] == ("/futures/v1/snapshot", {"product_code": "ES", "limit": 1})
+    # the front contract and the next, both spellings (0.4.1: by product alone, a back month came first)
+    assert session.calls[0] == ("/futures/v1/snapshot", {"ticker.any_of": "ESZ6,ESZ26,ESH7,ESH27", "limit": 4})
     if asked >= 2:
         assert session.calls[1] == ("/futures/v1/trades/ESZ6", {"limit": 1})  # the contract the snapshot named
     if asked == 3:
@@ -192,7 +193,8 @@ def test_a_scan_of_every_class_finds_each_plan_in_11_to_13_requests():
     found, session = _scan(stocks="advanced", index="DELAYED", fx="starter", crypto="starter", future="advanced")
     assert found.plan == {"MASSIVE_TIER": "advanced", "MASSIVE_TIER_INDICES": "starter", "MASSIVE_TIER_CURRENCIES": "starter",
                           "MASSIVE_TIER_CRYPTO": "starter", "MASSIVE_TIER_FUTURES": "advanced"}
-    assert len(session.calls) == 13 and all(p.get("limit") == 1 for _, p in session.calls)  # the first page alone each
+    assert len(session.calls) == 13  # the first page alone each, of one row (the futures snapshot: its 4 contracts)
+    assert all(p.get("limit") == (4 if path == "/futures/v1/snapshot" else 1) for path, p in session.calls)
     assert found.alike == {"MASSIVE_TIER_INDICES": ("advanced",)}  # DELAYED: Advanced without its agreements, too
     rows = _rows(found)
     assert rows["indices plan: starter"][0] and "15 min delayed" in rows["indices plan: starter"][1]
@@ -344,17 +346,17 @@ def test_an_undecided_class_says_the_last_finding_stands_and_the_plugin_lets_it(
         assert ok is False and "last scan's finding stands" in detail and "stays as set" not in detail
 
 
-def test_a_paid_futures_plan_says_its_delay_is_not_probed():
-    """The futures probes read history and trades, not how fresh the data is: a futures Advanced key without the CME
-    agreements is found advanced and shown as real time. The row and PLAN_NOTE say so (PLAN_NOTE said the scan
-    finds a missing agreement for every class)."""
+def test_a_paid_futures_plan_whose_delay_was_not_measured_says_so():
+    """The futures plan is found by history and trades; how fresh its data is, by its snapshot's stamps while CME
+    trades (0.4.1, test_timing.py). Answers without stamps measure nothing, and the plan row says its delay is not
+    measured yet (0.4.0: "not probed")."""
     for plan in ("starter", "developer", "advanced"):
         found, _ = _scan(future=plan)
-        assert "delay is not probed" in _rows(found)[f"futures plan: {plan}"][1]
+        assert "delay is not measured yet" in _rows(found)[f"futures plan: {plan}"][1]
     found, _ = _scan(future="free")
-    assert "delay is not probed" not in _rows(found)["futures plan: free"][1]
+    assert "not measured" not in _rows(found)["futures plan: free"][1]
     found, _ = _scan(index="DELAYED")
-    assert "delay is not probed" not in _rows(found)["indices plan: starter"][1]
+    assert "not measured" not in _rows(found)["indices plan: starter"][1]
     note = massive.PLAN_NOTE
-    assert "index plan answers DELAYED" in note and "futures plan without the CME agreements is still shown as real time" in note
-    assert "index plan answers DELAYED, and the scan finds that" in note  # said of indices alone
+    assert "index plan answers DELAYED, and the scan finds that" in note
+    assert "timestamps" in note and "futures Advanced plan without the CME agreements is found by its stamps" in note

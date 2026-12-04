@@ -147,12 +147,14 @@ MASSIVE_REST = Api(
              "Futures", used="a contract's 1-second, minute and session bars; the plan scan's session bars 6 years back "
              "(Advanced)", docs=_rest("futures/aggregates")),
         Call("GET /futures/v1/snapshot", "the futures contracts' latest trade, quote, minute and session (Starter and up)",
-             "Futures", used="the plan scan only: ES's snapshot, refused on Futures Basic",
+             "Futures", used="the plan scan only: ES's front and next contracts, refused on Futures Basic; their last trade and "
+                  "quote stamps tell real time from 10 minutes delayed while CME trades (0.4.1)",
              docs=_rest("futures/snapshots/contracts-snapshot")),
         Call("GET /futures/v1/trades/{ticker}", "a futures contract's trades (Developer and up)", "Futures",
              used="the plan scan only: one trade tells Developer and up", docs=_rest("futures/trades-quotes/trades")),
         Call("GET /v3/snapshot/indices", "indices' latest values, each with its timeframe (DELAYED or REAL-TIME)",
-             "Indices", used="the plan scan only: I:SPX's timeframe names the Indices plan",
+             "Indices", used="the plan scan only: I:SPX's value's last_updated (while the index session is open, 0.4.1) or "
+                  "its timeframe names the Indices plan",
              docs=_rest("indices/snapshots/indices-snapshot")),
         Call("GET /futures/v1/schedules", "the futures products' trading sessions, breaks and holiday changes", "Futures",
              used="each futures product's sessions for the next 60 days", docs=_rest("futures/schedules")),

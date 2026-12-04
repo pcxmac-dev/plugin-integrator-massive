@@ -5,7 +5,8 @@ stocks, indices, currencies, crypto and futures on its REST API, one plan per as
 1-second and minute bars, reference data (exchanges, listings, trade conditions, market holidays)
 and its headlines (a publisher in this plugin, `massive-news`, read every 30 minutes on the same key
 and limits). Its scan finds every asset class's plan from what the key may ask for (0.4.0: stocks,
-indices, currencies, crypto and futures; 11 to 13 requests a scan, weekly and on Rescan).
+indices, currencies, crypto and futures; 11 to 13 requests a scan, weekly and on Rescan), and whether indices and
+futures come in real time or delayed from the newest data's timestamps while their market is open (0.4.1).
 
 A Liminal provider plugin released on its own: a class each on the class contract (plugin API 2.2),
 `MassivePlugin` (its feed, a `FeedPlugin`) and `MassiveHeadlines` (its headlines, a `PublisherPlugin`).
@@ -87,10 +88,10 @@ settles a class:
 | Class | Requests | Asked | Plan it tells |
 | --- | --- | --- | --- |
 | stocks | 7 | AAPL's daily bars 3, 6, 11 and 21 years back; its 1-second bars, trades and quotes of the last week | `free` to `advanced` |
-| indices | 1 | I:SPX's snapshot (`/v3/snapshot/indices`) | refused or `NOT_ENTITLED`: `free`; `DELAYED`: `starter` (or `advanced` without the exchange agreements); `REAL-TIME`: `advanced` |
+| indices | 1 | I:SPX's snapshot (`/v3/snapshot/indices`) | refused or `NOT_ENTITLED`: `free`; else its value's `last_updated` while the index session is open: seconds old `advanced`, about 15 minutes `starter` (or `advanced` without the exchange agreements); else its `timeframe`: `DELAYED` `starter`, `REAL-TIME` `advanced`; neither: undecided |
 | currencies | 1 | C:EURUSD's daily bars 3 years back | served: `starter`; refused or none: `free` |
 | crypto | 1 | X:BTCUSD's newest trade | served: `starter`; refused: `free` |
-| futures | 1 to 3 | ES's snapshot; the newest trade of the contract it names; session bars of the contract front 6 years back | snapshot refused: `free`; trades refused: `starter`; old bars refused (or none: undecided): `developer`; served: `advanced` |
+| futures | 1 to 3 | the snapshot of ES's front and next contracts; the newest trade of the most recently traded one; session bars of the contract front 6 years back | snapshot refused: `free`; trades refused: `starter`; old bars refused (or none: undecided): `developer`; served: `advanced`. Its last trade and quote stamps, while CME trades: real time or 10 minutes delayed |
 
 11 to 13 requests a scan; each goes through its class's window (5 a minute on a free class). A class whose probe fails
 otherwise than by a refusal, or whose answers name no plan, keeps the last scan's finding (free if there is none; the
@@ -99,5 +100,28 @@ variable (the Plan rows: "automatic: ... (its scan)"), from the next run of the 
 none; `MASSIVE_RPM` caps every class's), how far back it reaches and how fresh its data is.
 
 Real time needs Massive's exchange agreements signed in its dashboard. Without them an index plan answers `DELAYED`
-and the scan finds that. The futures probes read history and trades only, not how fresh the data is: a futures
-Advanced key without the CME agreements is found `advanced` and shown as real time though its data is delayed.
+and the scan finds that; a futures Advanced key without the CME agreements is still found `advanced` (its history),
+and its data row says its data came 10 minutes late.
+
+### Real time or delayed, from the timestamps (0.4.1)
+
+The same answers carry when their newest data was made: I:SPX's `last_updated`, ES's `last_trade`, `last_quote` and
+`last_minute` stamps (nanoseconds or milliseconds, read by their size). The scan compares the newest with its own
+clock when the answer came (`timing.py`), and only while that market's regular session is open by the app's own
+calendar (`liminal_libs.freshness.CALENDAR`, the one the Fetcher and the globe use: NYSE holidays and early closes, CME's
+sessions and holiday halts, and the official schedules it was given), long enough after the open for a delayed plan to
+show this session (the delay and 5 minutes): the US index session (09:30-16:00 ET) for I:SPX, CME Globex for ES.
+
+| Newest stamp's age | Means |
+| --- | --- |
+| within 2 minutes (a stamp up to a minute ahead of the clock counts as now) | real time |
+| the plan's delay, 3 minutes under to 5 over (indices 12-20 minutes, futures 7-15) | delayed |
+| anything else, the market closed or open too briefly, this PC's clock a minute or more off Massive's (its Date header) | undecided |
+
+Each measured class has a data row on the Plugins view: "indices data: real time" (or "15 min delayed", "futures
+data: 10 min delayed"), which signal decided (the timestamps, or Massive's `timeframe` for indices when the stamps
+could not; a disagreement is named and the timestamps win) and when it was measured ("measured 2026-12-03 15:42 UTC
+(10:42 ET)"). An index plan nothing decided keeps the last scan's finding, and its row says "waiting for the session"
+with when it opens: the weekly scan can fall on a weekend again, so the app's hourly sync asks the plugin's `recheck`
+between weekly scans (liminal-charts' `_scan`), which asks that class alone (the index or futures snapshot, one
+request) once its session can tell, and never again once it has; the weekly scan stays due when it was.

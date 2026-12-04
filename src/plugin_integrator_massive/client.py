@@ -53,6 +53,15 @@ class MassiveSource(DataSource):
 
     def __init__(self, client: MassiveClient):
         self.client = client
+        # the scan's own clock (0.4.1): when an answer came, against which its newest timestamps are compared
+        self.clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
+
+    def _answered(self) -> dict[str, datetime | None]:
+        """When the answer just received came: the scan's clock (`checked`) and Massive's own (`server`, the answer's
+        Date header, or None)."""
+        from .timing import server_time
+
+        return {"checked": self.clock(), "server": server_time(getattr(self.client, "last_headers", None))}
 
     @property
     def requests_made(self) -> int:
@@ -105,19 +114,24 @@ class MassiveSource(DataSource):
     # each result's timeframe (DELAYED, REAL-TIME) or its per-ticker error (NOT_ENTITLED). The plugin's
     # index_tier_for, fx_tier_for, crypto_tier_for and future_tier_for name the plan.
 
-    def index_reach(self) -> dict[str, str | None]:
+    def index_reach(self) -> dict:
         """Indices (one request): I:SPX's v3 snapshot. {"index_snapshot": NOT_AUTHORIZED (a 403: no snapshot on the
         plan, Indices Basic) | NOT_ENTITLED | NOT_FOUND (its result's error) | DELAYED | REAL-TIME (its timeframe) |
-        OK (answered, no timeframe said) | None (no result)}."""
+        OK (answered, no timeframe said) | None (no result)}; with a value, its newest stamp too (0.4.1: "index_newest",
+        the result's `last_updated`) and when the answer came ("checked", "server": timing.judge compares them)."""
         try:
             data = self.client.get("/v3/snapshot/indices", {"ticker.any_of": INDEX_PROBE, "limit": 1})
         except NotEntitled:
             return {"index_snapshot": "NOT_AUTHORIZED"}
+        answered = self._answered()
         rows = [r for r in data.get("results") or [] if isinstance(r, dict)]
         r = next((r for r in rows if r.get("ticker") == INDEX_PROBE), rows[0] if rows else None)
         if r is None:
             return {"index_snapshot": None}
-        return {"index_snapshot": str(r.get("error") or r.get("timeframe") or "OK").upper()}
+        said = str(r.get("error") or r.get("timeframe") or "OK").upper()
+        if r.get("error"):
+            return {"index_snapshot": said}
+        return {"index_snapshot": said, "index_newest": r.get("last_updated"), **answered}
 
     def fx_reach(self, today: date | None = None) -> dict[str, bool]:
         """Currencies (one request): a week of C:EURUSD's daily bars FX_DEPTH years back. {"fx_day_3y": data
@@ -133,20 +147,32 @@ class MassiveSource(DataSource):
         except NotEntitled:
             return {"crypto_trades": False}
 
-    def future_reach(self, today: date | None = None) -> dict[str, bool | None]:
-        """Futures (one to three requests, each asked only when the one before leaves the plan open): ES's contracts
-        snapshot (refused on Futures Basic), then the newest trade of the contract it named (Developer and up), then a
-        week of session bars of the ES contract that was front FUTURE_DEPTH years back (more than Developer's 5 years:
-        Advanced). {"future_snapshot", "future_trades", "future_day_6y"}: a key not asked is left out; the old
-        contract answering nothing is None (undecided, its name may not be Massive's), never a refusal."""
-        today = today or datetime.now(timezone.utc).date()
+    def future_reach(self, today: date | None = None, snapshot_only: bool = False) -> dict:
+        """Futures (one to three requests, each asked only when the one before leaves the plan open): the snapshot of
+        ES's front and next contracts (refused on Futures Basic), then the newest trade of the contract it named
+        (Developer and up), then a week of session bars of the ES contract that was front FUTURE_DEPTH years back
+        (more than Developer's 5 years: Advanced). {"future_snapshot", "future_trades", "future_day_6y"}: a key not
+        asked is left out; the old contract answering nothing is None (undecided, its name may not be Massive's),
+        never a refusal. With the snapshot, its newest stamp (0.4.1: "future_newest", of the contract and field in
+        "future_newest_of": the most recently traded of them, the front one) and when it came ("checked", "server").
+        `snapshot_only`: the snapshot alone (one request: the delay's recheck)."""
+        today = today or self.clock().astimezone(_ET).date()  # the contracts front by the scan's clock
         try:
-            data = self.client.get("/futures/v1/snapshot", {"product_code": FUTURE_PROBE, "limit": 1})
+            data = self.client.get("/futures/v1/snapshot", {"ticker.any_of": ",".join(future_probes(FUTURE_PROBE, today)),
+                                                            "limit": 4})
         except NotEntitled:
             return {"future_snapshot": False}
-        out: dict[str, bool | None] = {"future_snapshot": True}
+        answered = self._answered()
+        out: dict = {"future_snapshot": True}
         rows = [r for r in data.get("results") or [] if isinstance(r, dict)]
-        named = str(rows[0].get("ticker") or "") if rows else ""
+        newest = max(((t, f"{r.get('ticker') or '?'} {field}", raw, r) for r in rows
+                      for field, raw, t in _future_stamps(r)), key=lambda x: x[0], default=None)
+        out.update({"future_newest": newest[2] if newest else None, "future_newest_of": newest[1] if newest else None,
+                    **answered})
+        if snapshot_only:
+            return out
+        row = newest[3] if newest else rows[0] if rows else {}
+        named = str(row.get("ticker") or "")
         live = named if named.upper().startswith(FUTURE_PROBE) else front_contract(FUTURE_PROBE, today)
         try:
             self.client.get(f"/futures/v1/trades/{live.upper()}", {"limit": 1})
@@ -383,14 +409,44 @@ FUTURE_DEPTH = 6  # years back: Futures Developer keeps 5 years, Advanced all (s
 _MONTHS = "FGHJKMNQUVXZ"  # futures month codes, January to December
 
 
+def future_probes(product: str, day: date) -> tuple[str, ...]:
+    """The contracts the futures snapshot asks for (0.4.1): the one front on `day` and the next, each spelled with a
+    one-digit year (ESZ6) and two (ESZ26), as Massive's examples spell both: the liquid ones, whose newest trade is
+    seconds old while the market trades (asked by product alone, the first by name came first: a back month)."""
+    y, m = _front(day)
+    after = date(y, m, 15) - timedelta(days=7)  # the day the front one rolls: the next is front from then
+    return (front_contract(product, day), front_contract(product, day, digits=2),
+            front_contract(product, after), front_contract(product, after, digits=2))
+
+
+def _future_stamps(row: dict):
+    """A futures snapshot row's stamps: (field, raw value, UTC time) for its last trade, quote and minute."""
+    from .timing import to_utc
+
+    for part in ("last_trade", "last_quote", "last_minute"):
+        got = row.get(part)
+        if not isinstance(got, dict):
+            continue
+        for key in ("last_updated", "sip_timestamp", "timestamp", "bid_timestamp", "ask_timestamp"):
+            t = to_utc(got.get(key))
+            if t is not None:
+                yield f"{part}.{key}", got.get(key), t
+
+
 def front_contract(product: str, day: date, digits: int = 1) -> str:
     """The quarterly (March, June, September, December) contract of `product` that is front on `day`: the first
     whose month's 15th is more than a week after it (ES rolls about a week before its third Friday), with a one-digit
     year (Massive's spelling, ESZ6) or two."""
+    y, m = _front(day)
+    return f"{product.upper()}{_MONTHS[m - 1]}{y % 10 if digits == 1 else f'{y % 100:02d}'}"
+
+
+def _front(day: date) -> tuple[int, int]:
+    """The year and month of the quarterly contract front on `day` (front_contract)."""
     y, m = day.year, day.month
     while m % 3 or date(y, m, 15) <= day + timedelta(days=7):
         y, m = (y + 1, 1) if m == 12 else (y, m + 1)
-    return f"{product.upper()}{_MONTHS[m - 1]}{y % 10 if digits == 1 else f'{y % 100:02d}'}"
+    return y, m
 
 
 def _news_rows(rows: list[dict]) -> list[dict]:
