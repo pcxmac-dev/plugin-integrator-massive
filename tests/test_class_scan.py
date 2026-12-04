@@ -196,7 +196,8 @@ def test_a_scan_of_every_class_finds_each_plan_in_11_to_13_requests():
     assert found.alike == {"MASSIVE_TIER_INDICES": ("advanced",)}  # DELAYED: Advanced without its agreements, too
     rows = _rows(found)
     assert rows["indices plan: starter"][0] and "15 min delayed" in rows["indices plan: starter"][1]
-    assert rows["futures plan: advanced"] == (True, "all of Massive's history (since 2017-04-03), real time, no request limit")
+    assert rows["futures plan: advanced"][0] is True
+    assert rows["futures plan: advanced"][1].startswith("all of Massive's history (since 2017-04-03), real time, no request limit")
     assert rows["currencies plan: starter"][1].startswith("all of Massive's history (since 2009-09-25), real time")
     assert rows["index snapshot, I:SPX (Starter and up; its timeframe: DELAYED Starter, REAL-TIME Advanced)"] == (True, "DELAYED")
     free, session = _scan()  # every class free: the fewest requests
@@ -305,3 +306,55 @@ def test_a_class_on_the_stocks_plans_name_keeps_its_own_plan():
     assert dict(PLUGIN.settings({"MASSIVE_TIER": "starter"}).tier.by_asset) == {
         "index": TIERS["free"], "fx": TIERS["free"], "crypto": TIERS["free"], "future": TIERS["free"]}
     assert PLUGIN.settings({"MASSIVE_TIER": "starter", "MASSIVE_TIER_INDICES": "starter"}).tier.by_asset[0][0] == "fx"
+
+
+def test_massive_rpm_still_caps_every_class_and_never_lifts_a_free_one():
+    """The review of 0.4.0: the folding compared each class with the stocks plan after MASSIVE_RPM had changed its
+    rate, so with MASSIVE_RPM set no class was ever folded and each free class got its own window of 5 (3 a minute
+    asked, up to 23 sent), and a paid class none at all. A class on the stocks plan to the letter shares its window,
+    MASSIVE_RPM included; any other class's window is capped by MASSIVE_RPM, never raised."""
+    low = PLUGIN.settings({"MASSIVE_RPM": "3"}).tier
+    assert low.by_asset == () and low.requests_per_minute == 3  # every class free: one window of 3, as before 0.4.0
+    lim = build_source("massive", load_settings(env={"MASSIVE_API_KEY": "k", "MASSIVE_RPM": "3"}, env_file=None),
+                       request_budget=1).client.class_limiters
+    assert lim == {}  # no class window of its own: every request through the one of 3
+    paid = PLUGIN.settings({"MASSIVE_TIER": "advanced", "MASSIVE_RPM": "100", "MASSIVE_TIER_FUTURES": "advanced"}).tier
+    assert asset_tier(paid, "future").requests_per_minute == 100  # capped as before 0.4.0, not unlimited
+    assert asset_tier(paid, "future").history_start == date(2017, 4, 3)  # still its own plan
+    assert asset_tier(paid, "index").requests_per_minute == 5  # a free class is never raised by MASSIVE_RPM
+    unlimited = PLUGIN.settings({"MASSIVE_TIER": "advanced", "MASSIVE_RPM": "0", "MASSIVE_TIER_FUTURES": "developer"}).tier
+    assert asset_tier(unlimited, "index").requests_per_minute == 5 and asset_tier(unlimited, "future").requests_per_minute is None
+    folded = PLUGIN.settings({"MASSIVE_TIER": "starter", "MASSIVE_RPM": "50", "MASSIVE_TIER_INDICES": "starter"}).tier
+    assert "index" not in dict(folded.by_asset) and asset_tier(folded, "index").requests_per_minute == 50  # the stocks window
+    assert asset_tier(folded, "fx").requests_per_minute == 5
+
+
+def test_an_undecided_class_says_the_last_finding_stands_and_the_plugin_lets_it():
+    """A class whose probe fails or names no plan is left out of the scan's plan; the plugin names its classes in
+    `scan_keeps`, so the app keeps the last finding for it (liminal-charts' _scan) rather than falling back to free,
+    and the row says so (it said "the plan stays as set", which was not so)."""
+    assert PLUGIN.scan_keeps == tuple(massive.MASSIVE_CLASS_TIERS.values())
+    assert "MASSIVE_TIER" not in PLUGIN.scan_keeps and set(PLUGIN.scan_keeps) <= set(PLUGIN.plan_vars)
+    rules = {**stocks(), **index(None), **fx("free"), **crypto("free"),
+             "/futures/v1/snapshot": FakeResponse(500, {"status": "ERROR", "message": "internal"})}
+    found = PLUGIN.scan(MassiveSource(MassiveClient("KEY", session=Answers(rules), sleep=lambda s: None, max_retries=0)))
+    rows = _rows(found)
+    for label in ("futures", "indices"):
+        ok, detail = rows[f"{label} plan: not decided"]
+        assert ok is False and "last scan's finding stands" in detail and "stays as set" not in detail
+
+
+def test_a_paid_futures_plan_says_its_delay_is_not_probed():
+    """The futures probes read history and trades, not how fresh the data is: a futures Advanced key without the CME
+    agreements is found advanced and shown as real time. The row and PLAN_NOTE say so (PLAN_NOTE said the scan
+    finds a missing agreement for every class)."""
+    for plan in ("starter", "developer", "advanced"):
+        found, _ = _scan(future=plan)
+        assert "delay is not probed" in _rows(found)[f"futures plan: {plan}"][1]
+    found, _ = _scan(future="free")
+    assert "delay is not probed" not in _rows(found)["futures plan: free"][1]
+    found, _ = _scan(index="DELAYED")
+    assert "delay is not probed" not in _rows(found)["indices plan: starter"][1]
+    note = massive.PLAN_NOTE
+    assert "index plan answers DELAYED" in note and "futures plan without the CME agreements is still shown as real time" in note
+    assert "index plan answers DELAYED, and the scan finds that" in note  # said of indices alone

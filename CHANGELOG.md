@@ -33,6 +33,16 @@ per class, a delayed class, undecided answers, a failing probe, a 429), the requ
 paid lifts its 5-a-minute window and reaches back as its plan does (fails when the class probes are undone), and that
 a class plan the user set wins over the scan. Nothing is sent: a stand-in session answers by the request's path.
 
+Its review's fixes, before landing: `MASSIVE_RPM` caps every class again. The folding compared a class with the stocks
+plan after `MASSIVE_RPM` had changed its rate, so with `MASSIVE_RPM` set no class was folded: each free class had its own
+window of 5 (`MASSIVE_RPM=3` sent up to 23 a minute) and a paid class none. A class is folded when it is the stocks plan
+as Massive sells it, and every other class's window is capped by `MASSIVE_RPM`, never raised (a free class stays at 5).
+A class the scan cannot decide (its probe failed, or its answers named no plan) keeps the last scan's finding: the
+plugin names its classes in `scan_keeps` and the app carries the finding over (liminal-charts' `_scan`), where it fell
+back to free until the next scan though its row said the plan stayed. `PLAN_NOTE`, the README and a paid futures
+plan's row say the futures probes do not see the delay: a futures Advanced key without the CME agreements is found
+`advanced` and shown as real time (only an index plan answers `DELAYED`).
+
 ## 0.3.1 (2026-11-24)
 
 Headlines no longer skipped after 100 new ones (the review of 2026-11-21, item 26). A read asked for one page of 100

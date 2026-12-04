@@ -35,7 +35,8 @@ Settings (user environment variables; the key is only ever read from the environ
                       (Massive sells one per class; currencies and crypto are one product, Currencies;
                       default: free). The scan finds them; indices free | starter | advanced, currencies
                       and crypto free | starter, futures free | starter | developer | advanced
-    MASSIVE_RPM       override the tier's requests-per-minute limit (0 = unlimited)
+    MASSIVE_RPM       override the tier's requests-per-minute limit (0 = unlimited); it caps every
+                      other class's window too, never raising one (a free class stays at 5)
     MASSIVE_BASE_URL  API base URL (default: Massive's own)
     MASSIVE_MAX_REQUESTS_PER_RUN   hard cap on API requests in one command (default: 250)
     MASSIVE_MAX_REQUESTS_PER_DAY   hard cap on API requests per day, all runs (default: 2000)
@@ -184,8 +185,15 @@ CLASS_PROBES = (  # (asset, its plan variable, the source's probe, the finding, 
 )
 PLAN_NOTE = ("every asset class's plan is probed (stocks 7 requests, indices 1, currencies 1, crypto 1, futures 1 to "
              "3: 11 to 13 a scan), and each found is used where you have not set its variable. A free class is held "
-             "to 5 requests a minute, a paid one to none. Real time needs Massive's exchange agreements signed in its "
-             "dashboard too: without them a real-time plan answers as the delayed one below it, and the scan finds that")
+             "to 5 requests a minute, a paid one to none (MASSIVE_RPM caps them all). A class the scan cannot decide "
+             "keeps the last scan's finding. Real time needs Massive's exchange agreements signed in its dashboard too: "
+             "without them an index plan answers DELAYED, and the scan finds that; the futures probes read history and "
+             "trades only, so a real-time futures plan without the CME agreements is still shown as real time")
+# what an undecided class's row says (scan_keeps: the app keeps the last finding)
+UNDECIDED = "the last scan's finding stands (yours if you set it; free if there is neither)"
+# what a paid futures plan's row adds: the probes see history and trades, not how fresh the data is
+FUTURES_DELAY = ("; its delay is not probed: real time (Advanced) needs the CME agreements signed in Massive's "
+                 "dashboard, without them the data is delayed though shown as real time")
 
 
 def _plan_detail(asset: str, tier: Tier) -> str:
@@ -259,6 +267,9 @@ class MassivePlugin(FeedPlugin):
     # each class's own plans (CLASS_TIERS): the Plan rows offer only those
     plan_choices = {"MASSIVE_TIER": tuple(TIERS), **{v: tuple(CLASS_TIERS[a]) for a, v in MASSIVE_CLASS_TIERS.items()}}
     plan_note = PLAN_NOTE
+    # a scan that leaves one of these out decided nothing about it (its probe failed, or its answers named no
+    # plan): the app keeps the last scan's finding for it (liminal-charts' _scan) instead of falling back to free
+    scan_keeps = tuple(MASSIVE_CLASS_TIERS.values())
     kind = "consolidated"
     venue_notes = {"crypto": "consolidated across exchanges"}
     # every stock's year of 1-second bars after its minute history (the user, 2026-10-28: "all 7,800");
@@ -291,18 +302,23 @@ class MassivePlugin(FeedPlugin):
         tier_name = (variables.get("MASSIVE_TIER") or "").strip().lower() or "free"  # set but empty: the default
         if tier_name not in TIERS:
             raise ConfigError(f"Unknown MASSIVE_TIER {tier_name!r}; choose one of {', '.join(TIERS)}")
-        tier = TIERS[tier_name]
+        base = TIERS[tier_name]
+        tier = base
         rpm = _int(variables, "MASSIVE_RPM")
         if rpm is not None:
-            tier = replace(tier, requests_per_minute=rpm or None)
+            tier = replace(base, requests_per_minute=rpm or None)
         classes = []
         for asset, var in MASSIVE_CLASS_TIERS.items():
             own = class_tier(asset, (variables.get(var) or "").strip().lower() or "free", var)  # set but empty: free
-            # its own plan unless it is the stocks plan to the letter (history, rate): a class on the same name
-            # but another plan (futures Advanced from 2017, not 2003) keeps its own (folded into the stocks plan
-            # by its name until 0.4.0)
-            if own != replace(tier, by_asset=()):
-                classes.append((asset, own))
+            # its own plan unless it is the stocks plan to the letter (history, rate) as Massive sells it, before
+            # MASSIVE_RPM: such a class shares the stocks window, MASSIVE_RPM included (every class free is one
+            # window, as before 0.4.0). A class on the same name but another plan (futures Advanced from 2017, not
+            # 2003) keeps its own (folded into the stocks plan by its name until 0.4.0)
+            if own == replace(base, by_asset=()):
+                continue
+            if rpm and (own.requests_per_minute is None or own.requests_per_minute > rpm):
+                own = replace(own, requests_per_minute=rpm)  # MASSIVE_RPM caps every class's window, never lifts one
+            classes.append((asset, own))
         tier = replace(tier, by_asset=tuple(classes))
         per_run = _int(variables, "MASSIVE_MAX_REQUESTS_PER_RUN")
         per_day = _int(variables, "MASSIVE_MAX_REQUESTS_PER_DAY")
@@ -359,12 +375,12 @@ class MassivePlugin(FeedPlugin):
             except (RateLimited, Unauthorized):
                 raise  # the server said stop (its window, or the key): the scan ends, as the stocks probes' would
             except SourceError as e:
-                rows.append((f"{label} plan: not decided", False, f"its probe failed ({e}); the plan stays as set"))
+                rows.append((f"{label} plan: not decided", False, f"its probe failed ({e}); {UNDECIDED}"))
                 continue
             rows += [_row(k, v) for k, v in said.items()]
             name = tier_of(said)
             if name is None:
-                rows.append((f"{label} plan: not decided", False, "its answers name no plan; the plan stays as set"))
+                rows.append((f"{label} plan: not decided", False, f"its answers name no plan; {UNDECIDED}"))
                 continue
             plan[var] = name
             detail = _plan_detail(asset, CLASS_TIERS[asset][name])
@@ -374,6 +390,8 @@ class MassivePlugin(FeedPlugin):
             if asset == "future" and name == "developer" and said.get(f"future_day_{FUTURE_DEPTH}y") is None:
                 alike[var] = ("advanced",)  # the old contract answered nothing: Developer at least
                 detail += f"; at least: the contract of {FUTURE_DEPTH} years back answered nothing"
+            if asset == "future" and name != "free":
+                detail += FUTURES_DELAY
             rows.append((f"{label} plan: {name}", True, detail))
         return Scanned(tuple(rows), plan, alike)
 

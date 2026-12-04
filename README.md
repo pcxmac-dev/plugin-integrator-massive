@@ -44,7 +44,7 @@ settings (the plugin's `settings` hook), read when the app's settings load:
 | `MASSIVE_API_KEY` | required for any request (your dashboard's API key) |
 | `MASSIVE_TIER` | `free` (default), `starter`, `developer` or `advanced`: your Stocks plan; sets how far back the collector reaches; the scan finds it where you set none |
 | `MASSIVE_TIER_INDICES`, `MASSIVE_TIER_CURRENCIES`, `MASSIVE_TIER_CRYPTO`, `MASSIVE_TIER_FUTURES` | the plan of each other asset class (default `free`), each Massive's own: indices `free`, `starter` (15 minutes delayed) or `advanced` (real time); currencies and crypto `free` or `starter` (real time, all history); futures `free`, `starter` (2 years, 10 minutes delayed), `developer` (5 years, trades) or `advanced` (since 2017, real time). The scan finds each where you set none; a free class is held to 5 requests a minute, a paid one to none |
-| `MASSIVE_RPM` | override the plan's requests a minute (0 = unlimited) |
+| `MASSIVE_RPM` | override the plan's requests a minute (0 = unlimited); it caps every other class's window too, never raising one (a free class stays at 5) |
 | `MASSIVE_BASE_URL` | the API's base URL (default: Massive's own) |
 | `MASSIVE_MAX_REQUESTS_PER_RUN`, `MASSIVE_MAX_REQUESTS_PER_DAY` | hard caps (default 250 / 2000) |
 
@@ -93,6 +93,11 @@ settles a class:
 | futures | 1 to 3 | ES's snapshot; the newest trade of the contract it names; session bars of the contract front 6 years back | snapshot refused: `free`; trades refused: `starter`; old bars refused (or none: undecided): `developer`; served: `advanced` |
 
 11 to 13 requests a scan; each goes through its class's window (5 a minute on a free class). A class whose probe fails
-otherwise than by a refusal is left as it was; a 429 or a refused key ends the scan. What it finds is used wherever you
-have not set the class's variable (the Plan rows: "automatic: ... (its scan)"), from the next run of the feed on: its
-window (a paid class has none), how far back it reaches and how fresh its data is.
+otherwise than by a refusal, or whose answers name no plan, keeps the last scan's finding (free if there is none; the
+app carries it over); a 429 or a refused key ends the scan. What it finds is used wherever you have not set the class's
+variable (the Plan rows: "automatic: ... (its scan)"), from the next run of the feed on: its window (a paid class has
+none; `MASSIVE_RPM` caps every class's), how far back it reaches and how fresh its data is.
+
+Real time needs Massive's exchange agreements signed in its dashboard. Without them an index plan answers `DELAYED`
+and the scan finds that. The futures probes read history and trades only, not how fresh the data is: a futures
+Advanced key without the CME agreements is found `advanced` and shown as real time though its data is delayed.
