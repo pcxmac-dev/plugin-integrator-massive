@@ -1,6 +1,7 @@
 """What Massive's plugin attaches to (plugin API 2.2, liminal_libs.sources.apis): Massive's REST API, as its own pages
 said on 2026-11-11 (massive.com/docs and its index, massive.com/docs/llms.txt; the pricing pages; the knowledge base's
-request limits). One card for the whole plugin, its feed (`massive`) and its headlines (`massive-news`) alike: the app
+request limits; 0.4.0, 2026-12-03: the calls the plan scan's class probes make, from the indices, forex, crypto and
+futures pages). One card for the whole plugin, its feed (`massive`) and its headlines (`massive-news`) alike: the app
 draws a plugin's APIs and its parts' once each, by name.
 
 The user, 2026-11-11: "each plugin should reflect the the API its attached to, and present links that provide
@@ -42,8 +43,11 @@ MASSIVE_REST = Api(
             "(news); one WebSocket connection per asset class"),
     costs=("each asset class is a plan of its own, a month: Stocks Basic free (2 years, end of day), Starter $29 (5 "
            "years, 15 minutes delayed, second bars), Developer $79 (10 years, trades), Advanced $199 (20+ years, real "
-           "time, quotes); Options and Futures $29 and up, Indices and Currencies $49 and up (each with a free Basic "
-           "plan); Financials & Ratios $29; a year's billing 20% less. The requests themselves cost nothing more"),
+           "time, quotes); Indices Starter $49 (15 minutes delayed, snapshots), Advanced $99 (real time); Currencies "
+           "(forex and crypto, one plan) Starter $49 (real time, all history, second bars, crypto trades); Futures "
+           "Starter $29 (2 years, 10 minutes delayed), Developer $79 (5 years, trades), Advanced $199 (all since "
+           "2017, real time); Options $29 and up; each with a free Basic plan; Financials & Ratios $29; a year's "
+           "billing 20% less. The requests themselves cost nothing more"),
     links=(
         Link("Documentation", DOCS, "docs"),
         Link("REST quickstart", _rest("quickstart"), "guide"),
@@ -88,13 +92,14 @@ MASSIVE_REST = Api(
         Area("Futures", "contracts, products, schedules, bars, trades and quotes of CME, CBOT, NYMEX and COMEX",
              _rest("futures"),
              covered="a contract's 1-second, minute and session bars; the products of a day; each product's sessions "
-                     "for the next 60 days"),
+                     "for the next 60 days; the plan scan's snapshot, trade and old session bars of ES"),
         Area("Indices", "index values and bars, snapshots, indicators", _rest("indices"),
-             covered="index bars (I: tickers, on the aggregates endpoint)"),
+             covered="index bars (I: tickers, on the aggregates endpoint); I:SPX's snapshot by the plan scan"),
         Area("Forex", "currency pairs' bars, quotes, snapshots and conversion", _rest("forex"),
-             covered="currency pairs' bars (C: tickers, on the aggregates endpoint)"),
+             covered="currency pairs' bars (C: tickers, on the aggregates endpoint); the plan scan's EUR/USD bars 3 "
+                     "years back"),
         Area("Crypto", "crypto pairs' bars, trades, snapshots and indicators", _rest("crypto"),
-             covered="crypto pairs' bars (X: tickers, on the aggregates endpoint)"),
+             covered="crypto pairs' bars (X: tickers, on the aggregates endpoint); one BTC/USD trade by the plan scan"),
         Area("Economy", "treasury yields, inflation and its expectations, the labor market, funding conditions",
              _rest("economy")),
         Area("Alternative", "consumer spending by merchant", _rest("alternative")),
@@ -110,13 +115,14 @@ MASSIVE_REST = Api(
         Call("GET /v2/aggs/ticker/{stocksTicker}/range/{multiplier}/{timespan}/{from}/{to}",
              "a ticker's bars over a range, adjusted for splits, up to 50,000 a page", STOCKS,
              used="every bar it collects: stocks, indices (I:), currencies (C:) and crypto (X:) at 1 second, 1 minute "
-                  "and 1 day; the plan scan's daily bars 3, 6, 11 and 21 years back",
+                  "and 1 day; the plan scan's daily bars 3, 6, 11 and 21 years back (AAPL) and 3 years back (C:EURUSD)",
              docs=_rest("stocks/aggregates/custom-bars")),
         Call("GET /v2/aggs/grouped/locale/us/market/stocks/{date}", "every US stock's daily bar of one day", STOCKS,
              used="the whole market's day in one request (the daily fill)",
              docs=_rest("stocks/aggregates/daily-market-summary")),
         Call("GET /v3/trades/{stockTicker}", "a ticker's trades over a time range (Developer and up)", TRADES,
-             used="a stock's trades; the plan scan's trades probe", docs=_rest("stocks/trades-quotes/trades")),
+             used="a stock's trades; the plan scan's trades probes (AAPL; X:BTCUSD: Currencies Starter)",
+             docs=_rest("stocks/trades-quotes/trades")),
         Call("GET /v3/quotes/{stockTicker}", "a ticker's NBBO quotes over a time range (Advanced)", TRADES,
              used="the plan scan only: one quote tells Advanced", docs=_rest("stocks/trades-quotes/quotes")),
         Call("GET /v3/reference/tickers", "the tickers, filtered by market, exchange and type, paged", TICKERS,
@@ -138,7 +144,16 @@ MASSIVE_REST = Api(
              used="the headlines (massive-news): one request every 30 minutes, its next pages when "
                   "over 100 are new", docs=_rest("stocks/news")),
         Call("GET /futures/v1/aggs/{ticker}", "a futures contract's bars, from a second to a session and longer",
-             "Futures", used="a contract's 1-second, minute and session bars", docs=_rest("futures/aggregates")),
+             "Futures", used="a contract's 1-second, minute and session bars; the plan scan's session bars 6 years back "
+             "(Advanced)", docs=_rest("futures/aggregates")),
+        Call("GET /futures/v1/snapshot", "the futures contracts' latest trade, quote, minute and session (Starter and up)",
+             "Futures", used="the plan scan only: ES's snapshot, refused on Futures Basic",
+             docs=_rest("futures/snapshots/contracts-snapshot")),
+        Call("GET /futures/v1/trades/{ticker}", "a futures contract's trades (Developer and up)", "Futures",
+             used="the plan scan only: one trade tells Developer and up", docs=_rest("futures/trades-quotes/trades")),
+        Call("GET /v3/snapshot/indices", "indices' latest values, each with its timeframe (DELAYED or REAL-TIME)",
+             "Indices", used="the plan scan only: I:SPX's timeframe names the Indices plan",
+             docs=_rest("indices/snapshots/indices-snapshot")),
         Call("GET /futures/v1/schedules", "the futures products' trading sessions, breaks and holiday changes", "Futures",
              used="each futures product's sessions for the next 60 days", docs=_rest("futures/schedules")),
         Call("GET /futures/v1/products", "the futures products' specifications, as of a day", "Futures",
@@ -179,7 +194,7 @@ MASSIVE_REST = Api(
         Call("GET /fed/v1/treasury-yields", "US Treasury yields by maturity", "Economy",
              docs=_rest("economy/treasury-yields")),
     ),
-    verified="2026-11-11",
+    verified="2026-12-03",
 )
 
 APIS = (MASSIVE_REST,)  # the plugin's, its feed's and its headlines' alike (one card: the app draws it once)

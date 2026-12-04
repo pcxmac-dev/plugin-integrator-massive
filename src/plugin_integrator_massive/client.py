@@ -98,6 +98,81 @@ class MassiveSource(DataSource):
             out["quotes"] = False
         return out
 
+    # The other asset classes' plan probes (0.4.0; the user, 2026-12-03: "the scan check them all"): one request
+    # each, the first page alone (limit 1), each through its own class's window (asset_class picks it by the path).
+    # What Massive's answers say (planning/logs/2026-12-03/massive-scan/plans.md): a product or endpoint outside the
+    # plan is a 403 NOT_AUTHORIZED (NotEntitled), and so is a day outside its history; the v3 index snapshot names
+    # each result's timeframe (DELAYED, REAL-TIME) or its per-ticker error (NOT_ENTITLED). The plugin's
+    # index_tier_for, fx_tier_for, crypto_tier_for and future_tier_for name the plan.
+
+    def index_reach(self) -> dict[str, str | None]:
+        """Indices (one request): I:SPX's v3 snapshot. {"index_snapshot": NOT_AUTHORIZED (a 403: no snapshot on the
+        plan, Indices Basic) | NOT_ENTITLED | NOT_FOUND (its result's error) | DELAYED | REAL-TIME (its timeframe) |
+        OK (answered, no timeframe said) | None (no result)}."""
+        try:
+            data = self.client.get("/v3/snapshot/indices", {"ticker.any_of": INDEX_PROBE, "limit": 1})
+        except NotEntitled:
+            return {"index_snapshot": "NOT_AUTHORIZED"}
+        rows = [r for r in data.get("results") or [] if isinstance(r, dict)]
+        r = next((r for r in rows if r.get("ticker") == INDEX_PROBE), rows[0] if rows else None)
+        if r is None:
+            return {"index_snapshot": None}
+        return {"index_snapshot": str(r.get("error") or r.get("timeframe") or "OK").upper()}
+
+    def fx_reach(self, today: date | None = None) -> dict[str, bool]:
+        """Currencies (one request): a week of C:EURUSD's daily bars FX_DEPTH years back. {"fx_day_3y": data
+        returned} (Currencies Basic keeps 2 years, Starter all since 2009)."""
+        return {f"fx_day_{FX_DEPTH}y": self._day_back(FX_PROBE, FX_DEPTH, today)}
+
+    def crypto_reach(self) -> dict[str, bool]:
+        """Crypto (one request): X:BTCUSD's newest trade. {"crypto_trades": answered} (trades are Currencies
+        Starter's; Basic is refused). Crypto is asked apart from the currencies though Massive sells them together."""
+        try:
+            self.client.get(f"/v3/trades/{CRYPTO_PROBE}", {"limit": 1})
+            return {"crypto_trades": True}
+        except NotEntitled:
+            return {"crypto_trades": False}
+
+    def future_reach(self, today: date | None = None) -> dict[str, bool | None]:
+        """Futures (one to three requests, each asked only when the one before leaves the plan open): ES's contracts
+        snapshot (refused on Futures Basic), then the newest trade of the contract it named (Developer and up), then a
+        week of session bars of the ES contract that was front FUTURE_DEPTH years back (more than Developer's 5 years:
+        Advanced). {"future_snapshot", "future_trades", "future_day_6y"}: a key not asked is left out; the old
+        contract answering nothing is None (undecided, its name may not be Massive's), never a refusal."""
+        today = today or datetime.now(timezone.utc).date()
+        try:
+            data = self.client.get("/futures/v1/snapshot", {"product_code": FUTURE_PROBE, "limit": 1})
+        except NotEntitled:
+            return {"future_snapshot": False}
+        out: dict[str, bool | None] = {"future_snapshot": True}
+        rows = [r for r in data.get("results") or [] if isinstance(r, dict)]
+        named = str(rows[0].get("ticker") or "") if rows else ""
+        live = named if named.upper().startswith(FUTURE_PROBE) else front_contract(FUTURE_PROBE, today)
+        try:
+            self.client.get(f"/futures/v1/trades/{live.upper()}", {"limit": 1})
+            out["future_trades"] = True
+        except NotEntitled:
+            out["future_trades"] = False
+            return out
+        then = today - timedelta(days=round(FUTURE_DEPTH * 365.25))
+        digits = len(live) - len(FUTURE_PROBE) - 1 if live[len(FUTURE_PROBE) + 1:].isdigit() else 1
+        old = front_contract(FUTURE_PROBE, then, digits=2 if digits == 2 else 1)  # spelled as Massive named the live one
+        try:
+            page = next(iter(self._future_pages(old, then, then + timedelta(days=7), "day", False, limit=1)), [])
+            out[f"future_day_{FUTURE_DEPTH}y"] = True if page else None
+        except NotEntitled:
+            out[f"future_day_{FUTURE_DEPTH}y"] = False
+        return out
+
+    def _day_back(self, ticker: str, years: int, today: date | None) -> bool:
+        """Whether a week of a ticker's daily bars `years` back is served (one request, limit 1)."""
+        today = today or datetime.now(timezone.utc).date()
+        start = today - timedelta(days=round(years * 365.25))
+        try:
+            return bool(next(iter(self._bar_pages(ticker, start, start + timedelta(days=7), "day", 1, False, limit=1)), []))
+        except NotEntitled:
+            return False
+
     def oldest_day(self, ticker: str = "AAPL", today: date | None = None) -> date | None:
         """The first day of a ticker's daily bars the plan serves (one request): where the
         source's history begins, for a symbol listed long before it."""
@@ -300,6 +375,22 @@ class MassiveSource(DataSource):
 
 FUTURE_RESOLUTIONS = {"second": "1sec", "minute": "1min", "hour": "1hour", "day": "1session"}
 _ET = ZoneInfo("America/New_York")
+
+# What the other classes' plan probes ask for (MassiveSource.index_reach, fx_reach, crypto_reach, future_reach)
+INDEX_PROBE, FX_PROBE, CRYPTO_PROBE, FUTURE_PROBE = "I:SPX", "C:EURUSD", "X:BTCUSD", "ES"
+FX_DEPTH = 3  # years back: Currencies Basic keeps 2 years, Starter all (forex since 2009-09-25)
+FUTURE_DEPTH = 6  # years back: Futures Developer keeps 5 years, Advanced all (since 2017-04-03)
+_MONTHS = "FGHJKMNQUVXZ"  # futures month codes, January to December
+
+
+def front_contract(product: str, day: date, digits: int = 1) -> str:
+    """The quarterly (March, June, September, December) contract of `product` that is front on `day`: the first
+    whose month's 15th is more than a week after it (ES rolls about a week before its third Friday), with a one-digit
+    year (Massive's spelling, ESZ6) or two."""
+    y, m = day.year, day.month
+    while m % 3 or date(y, m, 15) <= day + timedelta(days=7):
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return f"{product.upper()}{_MONTHS[m - 1]}{y % 10 if digits == 1 else f'{y % 100:02d}'}"
 
 
 def _news_rows(rows: list[dict]) -> list[dict]:

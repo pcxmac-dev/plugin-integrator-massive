@@ -11,8 +11,10 @@ carries its plan and caps. It relies on plugin API 2.2 and nothing of the app ou
 (docs/ARCHITECTURE.md in liminal: "Providers are plugins"); its version is this distribution's
 (pyproject.toml), so the classes' versions are left empty.
 
-Its scan finds the stocks plan from what the key may ask for (MassiveSource.plan_reach) and sets
-MASSIVE_TIER where you have not. The other classes' plans are not probed (PLAN_NOTE).
+Its scan finds every asset class's plan from what the key may ask for (0.4.0): the stocks plan
+(MassiveSource.plan_reach, seven requests) and each other class's (index_reach, fx_reach, crypto_reach,
+future_reach: one to three requests each), and sets MASSIVE_TIER and each MASSIVE_TIER_<CLASS> where you
+have not. Each class has its own plans (CLASS_TIERS: Massive's names, history and delays for that class).
 
 Its headlines are a publisher in this plugin (PUBLISHER, part_of="massive": a section of Massive's
 page in the Plugins view, never a plugin of their own; read by the app's publications.py every 30
@@ -30,7 +32,9 @@ Settings (user environment variables; the key is only ever read from the environ
                       the history the collector reaches back to. The scan (`liminal-charts capabilities massive`)
                       finds it
     MASSIVE_TIER_INDICES / _CURRENCIES / _CRYPTO / _FUTURES   the plan of each other asset class
-                      (Massive sells one per class; default: free)
+                      (Massive sells one per class; currencies and crypto are one product, Currencies;
+                      default: free). The scan finds them; indices free | starter | advanced, currencies
+                      and crypto free | starter, futures free | starter | developer | advanced
     MASSIVE_RPM       override the tier's requests-per-minute limit (0 = unlimited)
     MASSIVE_BASE_URL  API base URL (default: Massive's own)
     MASSIVE_MAX_REQUESTS_PER_RUN   hard cap on API requests in one command (default: 250)
@@ -43,12 +47,13 @@ from datetime import date, timedelta
 from typing import Mapping
 
 from liminal_libs.config import ConfigError, Tier, asset_tier
+from liminal_libs.errors import RateLimited, SourceError, Unauthorized
 from liminal_libs.freshness import Delay
 from liminal_libs.sources.publisher import Feed, Policy, PublisherPlugin
 from liminal_libs.sources.registry import (MAIN, Database, FeedPlugin, KeyVar, MachineLedger, RateLimiter, Scanned, limiter,
                                           machine_caps, minute_window)
 from .apis import APIS, KEYS
-from .client import BASE_URL, PAGE_LIMIT, MassiveClient, MassiveSource
+from .client import BASE_URL, FUTURE_DEPTH, FX_DEPTH, PAGE_LIMIT, MassiveClient, MassiveSource
 
 ASSETS = ("stock", "index", "fx", "crypto", "future")  # its asset classes, each on a plan of its own
 KEY = "MASSIVE_API_KEY"
@@ -64,6 +69,40 @@ TIERS: dict[str, Tier] = {
 # The variables naming Massive's plan for each asset class besides stocks (MASSIVE_TIER).
 MASSIVE_CLASS_TIERS = {"index": "MASSIVE_TIER_INDICES", "fx": "MASSIVE_TIER_CURRENCIES",
                        "crypto": "MASSIVE_TIER_CRYPTO", "future": "MASSIVE_TIER_FUTURES"}
+
+# Massive's plans for each other asset class (0.4.0; massive.com/pricing?product=indices, =currencies, =futures and
+# the docs, read 2026-12-03: planning/logs/2026-12-03/massive-scan/plans.md), named as the stocks plans are. A free
+# (Basic) plan is the stocks one (5 requests a minute, 2 years). Until 0.4.0 every class took the stocks tables.
+CLASS_TIERS: dict[str, dict[str, Tier]] = {
+    # Indices Basic, Starter (15 minutes delayed), Advanced (real time); no Developer. Their history as the plugin
+    # had it (Massive's pricing page says "1+ year" for each plan, its docs every plan's whole history)
+    "index": {"free": TIERS["free"], "starter": Tier("starter", requests_per_minute=None, history_years=5),
+              "advanced": TIERS["advanced"]},
+    # Currencies (forex and crypto, one product) Basic and Starter (real time, all history); no other plan
+    "fx": {"free": TIERS["free"],
+           "starter": Tier("starter", requests_per_minute=None, history_years=None, history_start=date(2009, 9, 25))},
+    "crypto": {"free": TIERS["free"],
+               "starter": Tier("starter", requests_per_minute=None, history_years=None, history_start=date(2013, 11, 1))},
+    # Futures Basic and Starter 2 years, Developer 5, Advanced all of it (since 2017-04-03)
+    "future": {"free": TIERS["free"], "starter": Tier("starter", requests_per_minute=None, history_years=2),
+               "developer": Tier("developer", requests_per_minute=None, history_years=5),
+               "advanced": Tier("advanced", requests_per_minute=None, history_years=None, history_start=date(2017, 4, 3))},
+}
+# A plan name a class does not have, as the plugin took it before 0.4.0 (every class offered all four): the plan of
+# that class it is (a setting kept from then still loads; the Plan rows offer only the class's own)
+CLASS_ALIASES = {"index": {"developer": "starter"}, "fx": {"developer": "starter", "advanced": "starter"},
+                 "crypto": {"developer": "starter", "advanced": "starter"}}
+
+
+def class_tier(asset: str, name: str, var: str | None = None) -> Tier:
+    """An asset class's plan by its name (CLASS_TIERS; the stocks' TIERS), an old name taken as its alias; a
+    ConfigError for a name the class has not."""
+    plans = CLASS_TIERS.get(asset, TIERS)
+    name = CLASS_ALIASES.get(asset, {}).get(name, name)
+    if name not in plans:
+        raise ConfigError(f"Unknown {var or MASSIVE_CLASS_TIERS.get(asset, 'MASSIVE_TIER')} {name!r}; "
+                          f"choose one of {', '.join(plans)}")
+    return plans[name]
 
 
 def tier_for(reach: dict[str, bool]) -> str:
@@ -87,9 +126,76 @@ REACH = {"day_3y": "stock daily bars 3 years back (Starter and up)",
          "second": "stock 1-second bars (the paid plans)",
          "trades": "stock trades (Developer and up)",
          "quotes": "stock quotes (Advanced)"}
-PLAN_NOTE = ("only the stocks plan (MASSIVE_TIER) is probed: the other asset classes' plans "
-             f"({', '.join(MASSIVE_CLASS_TIERS.values())}) are what you set, free unless you do. "
-             "A free class is held to 5 requests a minute, and a probe that took one for paid would lift that")
+
+
+def index_tier_for(reach: dict) -> str | None:
+    """The Indices plan I:SPX's snapshot names (MassiveSource.index_reach): refused, or its result not entitled,
+    Basic (no snapshot there); DELAYED Starter (or Advanced without the exchange agreements signed); REAL-TIME
+    Advanced; answered without a timeframe, Starter at least; no result or NOT_FOUND: undecided (None)."""
+    said = reach.get("index_snapshot")
+    if said in ("NOT_AUTHORIZED", "NOT_ENTITLED"):
+        return "free"
+    if said == "REAL-TIME":
+        return "advanced"
+    if said in ("DELAYED", "OK"):
+        return "starter"
+    return None
+
+
+def fx_tier_for(reach: dict) -> str | None:
+    """The Currencies plan: daily bars FX_DEPTH years back served, Starter; else Basic (2 years)."""
+    v = reach.get(f"fx_day_{FX_DEPTH}y")
+    return None if v is None else "starter" if v else "free"
+
+
+def crypto_tier_for(reach: dict) -> str | None:
+    """Crypto's (Currencies) plan: its trades answered, Starter; refused, Basic."""
+    v = reach.get("crypto_trades")
+    return None if v is None else "starter" if v else "free"
+
+
+def future_tier_for(reach: dict) -> str | None:
+    """The Futures plan: the snapshot refused, Basic; trades refused, Starter; session bars more than 5 years
+    back, Advanced; else Developer (also when the old contract answered nothing: at least Developer)."""
+    snap = reach.get("future_snapshot")
+    if snap is None:
+        return None
+    if not snap:
+        return "free"
+    if not reach.get("future_trades"):
+        return "starter"
+    return "advanced" if reach.get(f"future_day_{FUTURE_DEPTH}y") else "developer"
+
+
+# the other classes' probes (MassiveSource's), what each answer means, and the plan each finds
+CLASS_REACH = {
+    "index_snapshot": "index snapshot, I:SPX (Starter and up; its timeframe: DELAYED Starter, REAL-TIME Advanced)",
+    f"fx_day_{FX_DEPTH}y": f"currency daily bars {FX_DEPTH} years back, C:EURUSD (Starter)",
+    "crypto_trades": "crypto trades, X:BTCUSD (Starter)",
+    "future_snapshot": "futures snapshot, ES (Starter and up)",
+    "future_trades": "futures trades, ES (Developer and up)",
+    f"future_day_{FUTURE_DEPTH}y": f"futures session bars {FUTURE_DEPTH} years back, ES (Advanced)",
+}
+CLASS_PROBES = (  # (asset, its plan variable, the source's probe, the finding, the plan's label)
+    ("index", "MASSIVE_TIER_INDICES", "index_reach", index_tier_for, "indices"),
+    ("fx", "MASSIVE_TIER_CURRENCIES", "fx_reach", fx_tier_for, "currencies"),
+    ("crypto", "MASSIVE_TIER_CRYPTO", "crypto_reach", crypto_tier_for, "crypto"),
+    ("future", "MASSIVE_TIER_FUTURES", "future_reach", future_tier_for, "futures"),
+)
+PLAN_NOTE = ("every asset class's plan is probed (stocks 7 requests, indices 1, currencies 1, crypto 1, futures 1 to "
+             "3: 11 to 13 a scan), and each found is used where you have not set its variable. A free class is held "
+             "to 5 requests a minute, a paid one to none. Real time needs Massive's exchange agreements signed in its "
+             "dashboard too: without them a real-time plan answers as the delayed one below it, and the scan finds that")
+
+
+def _plan_detail(asset: str, tier: Tier) -> str:
+    """What an asset class's plan gives: its history, how fresh, its requests a minute."""
+    years = tier.history_years
+    history = (f"{years} years of history" if years else
+               f"all of Massive's history (since {tier.history_start})" if tier.history_start else "all of Massive's history")
+    delay = MassivePlugin.delays.get(tier.name, {}).get(asset)
+    rate = f"{tier.requests_per_minute} requests a minute" if tier.requests_per_minute else "no request limit"
+    return f"{history}, {delay.describe() if delay else 'end of day'}, {rate}"
 
 
 @dataclass(frozen=True)
@@ -150,7 +256,8 @@ class MassivePlugin(FeedPlugin):
     apis = APIS  # Massive's REST API (apis.py), with its headlines'
     plan_vars = ("MASSIVE_TIER", *MASSIVE_CLASS_TIERS.values(), "MASSIVE_MAX_REQUESTS_PER_RUN",
                  "MASSIVE_MAX_REQUESTS_PER_DAY")
-    plan_choices = {v: tuple(TIERS) for v in ("MASSIVE_TIER", *MASSIVE_CLASS_TIERS.values())}
+    # each class's own plans (CLASS_TIERS): the Plan rows offer only those
+    plan_choices = {"MASSIVE_TIER": tuple(TIERS), **{v: tuple(CLASS_TIERS[a]) for a, v in MASSIVE_CLASS_TIERS.items()}}
     plan_note = PLAN_NOTE
     kind = "consolidated"
     venue_notes = {"crypto": "consolidated across exchanges"}
@@ -162,18 +269,20 @@ class MassivePlugin(FeedPlugin):
     # by the feed itself since 2.0). Observed on Massive, Oct 2026: the free plan's stocks and indices
     # at the end of the day (a session's minute bars appear overnight), its currencies and crypto
     # through the end of the previous UTC day; futures (Basic) 8 hours delayed; the paid stock plans 15
-    # minutes delayed (Starter, Developer) or real time (Advanced).
+    # minutes delayed (Starter, Developer) or real time (Advanced). Massive's pages, 2026-12-03 (0.4.0):
+    # Indices Starter 15 minutes delayed, Advanced real time; Currencies Starter real time; Futures
+    # Starter and Developer 10 minutes delayed, Advanced real time (until 0.4.0: 15 minutes for the paid
+    # currencies, 8 hours for every futures plan). A row of a plan a class has not (indices Developer,
+    # currencies Developer and Advanced) is its alias's (CLASS_ALIASES).
     delays = {
         "free": {"stock": Delay("eod"), "index": Delay("eod"), "fx": Delay("utc_day"), "crypto": Delay("utc_day"),
                  "future": Delay("delay", timedelta(hours=8))},
         "starter": {"stock": Delay("delay", timedelta(minutes=15)), "index": Delay("delay", timedelta(minutes=15)),
-                    "fx": Delay("delay", timedelta(minutes=15)), "crypto": Delay("delay", timedelta(minutes=15)),
-                    "future": Delay("delay", timedelta(hours=8))},
+                    "fx": Delay("delay"), "crypto": Delay("delay"), "future": Delay("delay", timedelta(minutes=10))},
         "developer": {"stock": Delay("delay", timedelta(minutes=15)), "index": Delay("delay", timedelta(minutes=15)),
-                      "fx": Delay("delay", timedelta(minutes=15)), "crypto": Delay("delay", timedelta(minutes=15)),
-                      "future": Delay("delay", timedelta(hours=8))},
+                      "fx": Delay("delay"), "crypto": Delay("delay"), "future": Delay("delay", timedelta(minutes=10))},
         "advanced": {"stock": Delay("delay"), "index": Delay("delay"), "fx": Delay("delay"), "crypto": Delay("delay"),
-                     "future": Delay("delay", timedelta(hours=8))},
+                     "future": Delay("delay")},
     }
 
     def settings(self, variables: Mapping[str, str]) -> MassiveSettings:
@@ -188,11 +297,12 @@ class MassivePlugin(FeedPlugin):
             tier = replace(tier, requests_per_minute=rpm or None)
         classes = []
         for asset, var in MASSIVE_CLASS_TIERS.items():
-            name = (variables.get(var) or "free").strip().lower()
-            if name not in TIERS:
-                raise ConfigError(f"Unknown {var} {name!r}; choose one of {', '.join(TIERS)}")
-            if name != tier.name:
-                classes.append((asset, TIERS[name]))
+            own = class_tier(asset, (variables.get(var) or "").strip().lower() or "free", var)  # set but empty: free
+            # its own plan unless it is the stocks plan to the letter (history, rate): a class on the same name
+            # but another plan (futures Advanced from 2017, not 2003) keeps its own (folded into the stocks plan
+            # by its name until 0.4.0)
+            if own != replace(tier, by_asset=()):
+                classes.append((asset, own))
         tier = replace(tier, by_asset=tuple(classes))
         per_run = _int(variables, "MASSIVE_MAX_REQUESTS_PER_RUN")
         per_day = _int(variables, "MASSIVE_MAX_REQUESTS_PER_DAY")
@@ -230,14 +340,42 @@ class MassivePlugin(FeedPlugin):
         return MassiveSource(machine_caps(client, "massive", settings, key))
 
     def scan(self, source) -> Scanned:
-        """The stocks plan the key has (seven small requests, AAPL's): daily bars 3, 6, 11 and 21 years
-        back, then the last week's 1-second bars, trades and quotes."""
+        """Every asset class's plan the key has. Stocks (seven small requests, AAPL's): daily bars 3, 6,
+        11 and 21 years back, then the last week's 1-second bars, trades and quotes. Then each other
+        class (CLASS_PROBES, 0.4.0): indices I:SPX's snapshot (1), currencies C:EURUSD's daily bars 3
+        years back (1), crypto X:BTCUSD's trades (1), futures ES's snapshot, a contract's trades and session
+        bars 6 years back (1 to 3, each only when the one before leaves the plan open): 11 to 13 requests.
+        A class whose probe failed otherwise than by a refusal is undecided (its row says why; its plan is
+        then what you or the last finding set), the others go on; a 429 or a refused key stops the scan."""
         reach = source.plan_reach("AAPL")
         found = tier_for(reach)
         rows = [(REACH.get(k, k), ok, "") for k, ok in reach.items()]
         years = TIERS[found].history_years
         rows.append((f"stocks plan: {found}", True, f"{years} years of history" if years else "all of Massive's history"))
-        return Scanned(tuple(rows), {"MASSIVE_TIER": found})
+        plan, alike = {"MASSIVE_TIER": found}, {}
+        for asset, var, probe, tier_of, label in CLASS_PROBES:
+            try:
+                said = getattr(source, probe)()
+            except (RateLimited, Unauthorized):
+                raise  # the server said stop (its window, or the key): the scan ends, as the stocks probes' would
+            except SourceError as e:
+                rows.append((f"{label} plan: not decided", False, f"its probe failed ({e}); the plan stays as set"))
+                continue
+            rows += [_row(k, v) for k, v in said.items()]
+            name = tier_of(said)
+            if name is None:
+                rows.append((f"{label} plan: not decided", False, "its answers name no plan; the plan stays as set"))
+                continue
+            plan[var] = name
+            detail = _plan_detail(asset, CLASS_TIERS[asset][name])
+            if asset == "index" and name == "starter":
+                alike[var] = ("advanced",)  # Advanced without the exchange agreements answers DELAYED too
+                detail += "; or Advanced without Massive's exchange agreements signed (they answer alike)"
+            if asset == "future" and name == "developer" and said.get(f"future_day_{FUTURE_DEPTH}y") is None:
+                alike[var] = ("advanced",)  # the old contract answered nothing: Developer at least
+                detail += f"; at least: the contract of {FUTURE_DEPTH} years back answered nothing"
+            rows.append((f"{label} plan: {name}", True, detail))
+        return Scanned(tuple(rows), plan, alike)
 
     def has_keys(self, settings) -> bool:
         m = settings.plugin("massive")
@@ -250,8 +388,23 @@ class MassivePlugin(FeedPlugin):
         return {"stock": "sip", "index": "index", "fx": "otc", "crypto": "consolidated", "future": "cme"}
 
     def plan_resolutions(self, tier, asset):
-        # 1-second bars on a paid plan of the asset class (the free plan: day and minute bars, 2 years)
-        return ("day", "minute") if asset_tier(tier, asset).name == "free" else ("day", "minute", "second")
+        # 1-second bars on a paid plan of the asset class (the free plan: day and minute bars, 2 years);
+        # indices have none on any plan (Massive's pricing, 2026-12-03: index values, not trades)
+        if asset == "index" or asset_tier(tier, asset).name == "free":
+            return ("day", "minute")
+        return ("day", "minute", "second")
+
+
+REFUSALS = ("NOT_AUTHORIZED", "NOT_ENTITLED", "NOT_FOUND")  # what the index snapshot says when it gives no value
+
+
+def _row(key: str, v) -> tuple[str, bool, str]:
+    """A probe's row: what it asked, whether it was served, and what Massive said (refused, nothing, the
+    snapshot's timeframe or error)."""
+    if isinstance(v, str):
+        return CLASS_REACH.get(key, key), v not in REFUSALS, v
+    return CLASS_REACH.get(key, key), v is True, ("" if v else "refused (403) or nothing there" if v is False
+                                                    else "nothing answered: undecided")
 
 
 PLUGIN = MassivePlugin()

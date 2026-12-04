@@ -16,8 +16,8 @@ from liminal_libs.config import ConfigError, Settings, asset_tier, load_settings
 from liminal_libs.models import ETF
 from liminal_libs.sources import build_source, feed_profiles, markets, provider, publishers, rate_window, registry, supports
 from liminal_libs.symbols import resolve
-from plugin_integrator_massive import (ASSETS, MASSIVE_CLASS_TIERS, PLUGIN, PUBLISHER, TIERS, MassiveHeadlines, MassivePlugin,
-                                    MassiveSettings, tier_for)
+from plugin_integrator_massive import (ASSETS, CLASS_TIERS, MASSIVE_CLASS_TIERS, PLUGIN, PUBLISHER, TIERS, MassiveHeadlines,
+                                    MassivePlugin, MassiveSettings, tier_for)
 from plugin_integrator_massive.client import MassiveClient, MassiveSource, asset_class
 
 from .conftest import FakeResponse, FakeSession
@@ -96,7 +96,7 @@ def test_its_settings_are_its_own_read_with_the_apps_and_a_bad_value_stops_the_a
     own = s.plugin("massive")
     assert isinstance(own, MassiveSettings) and own.api_key == "k-1"  # stripped: a pasted line break failed every request
     assert own.tier.name == "starter" and dict(own.tier.by_asset) == {  # every class on another plan than the stocks'
-        "index": TIERS["free"], "fx": TIERS["free"], "crypto": TIERS["free"], "future": TIERS["developer"]}
+        "index": TIERS["free"], "fx": TIERS["free"], "crypto": TIERS["free"], "future": CLASS_TIERS["future"]["developer"]}
     assert own.base_url == "https://proxy.example" and (own.max_requests_per_run, own.max_requests_per_day) == (7, 2000)
     assert "k-1" not in repr(own) and "k-1" not in repr(s)  # never printed
     feed = s.for_source("massive")  # the app's settings as this feed sees them: its plans and caps
@@ -128,17 +128,23 @@ def test_a_plan_per_asset_class_and_the_probe_that_names_the_stocks_plan():
     assert tier_for({}) == "free" and tier_for({"quotes": False, "trades": True, "day_3y": True}) == "developer"
 
 
-def test_its_scan_finds_the_stocks_plan_and_leaves_the_other_classes_to_you():
+def test_its_scan_finds_the_stocks_plan_then_each_other_classes():
     reach = {"day_3y": True, "day_6y": True, "day_11y": False, "day_21y": False, "second": True, "trades": True,
              "quotes": False}
-    found = PLUGIN.scan(SimpleNamespace(plan_reach=lambda ticker: reach))
-    assert found.plan == {"MASSIVE_TIER": "developer"}
-    assert found.results[-1] == ("stocks plan: developer", True, "10 years of history")
+    found = PLUGIN.scan(SimpleNamespace(plan_reach=lambda ticker: reach,
+                                        index_reach=lambda: {"index_snapshot": "NOT_AUTHORIZED"},
+                                        fx_reach=lambda: {"fx_day_3y": False}, crypto_reach=lambda: {"crypto_trades": True},
+                                        future_reach=lambda: {"future_snapshot": True, "future_trades": False}))
+    assert found.plan == {"MASSIVE_TIER": "developer", "MASSIVE_TIER_INDICES": "free", "MASSIVE_TIER_CURRENCIES": "free",
+                          "MASSIVE_TIER_CRYPTO": "starter", "MASSIVE_TIER_FUTURES": "starter"}
+    assert found.results[7] == ("stocks plan: developer", True, "10 years of history")
     assert found.results[0] == ("stock daily bars 3 years back (Starter and up)", True, "")
-    assert [ok for _, ok, _ in found.results[:-1]] == list(reach.values())
+    assert [ok for _, ok, _ in found.results[:7]] == list(reach.values())
+    assert [w for w, _, _ in found.results if " plan: " in w] == [
+        "stocks plan: developer", "indices plan: free", "currencies plan: free", "crypto plan: starter", "futures plan: starter"]
     assert PLUGIN.plan_vars[0] == "MASSIVE_TIER" and set(MASSIVE_CLASS_TIERS.values()) <= set(PLUGIN.plan_vars)
     assert PLUGIN.plan_choices["MASSIVE_TIER"] == tuple(TIERS)
-    assert "MASSIVE_TIER_FUTURES" in PLUGIN.plan_note and "5 requests a minute" in PLUGIN.plan_note
+    assert "every asset class" in PLUGIN.plan_note and "5 requests a minute" in PLUGIN.plan_note
 
 
 def test_it_builds_its_client_on_its_own_key_plans_and_caps():
@@ -199,7 +205,9 @@ def test_it_is_a_class_on_plugin_api_2_2_and_the_app_loads_it_as_one():
     assert freshness.plan_delay(TIERS["free"], "stock").kind == "eod" and freshness.plan_delay(TIERS["free"], "fx").kind == "utc_day"
     assert freshness.plan_delay(TIERS["starter"], "stock").lag == timedelta(minutes=15)
     assert freshness.plan_delay(TIERS["advanced"], "crypto").describe() == "real time"
-    assert freshness.plan_delay(TIERS["developer"], "future").lag == timedelta(hours=8)
+    assert freshness.plan_delay(TIERS["developer"], "future").lag == timedelta(minutes=10)  # Massive's pages, 2026-12-03
+    assert freshness.plan_delay(TIERS["free"], "future").lag == timedelta(hours=8)
+    assert freshness.plan_delay(TIERS["starter"], "fx").describe() == "real time"
     assert freshness.DELAYS.declare(PLUGIN) is False  # declared already, the same rows: nothing changes
     # the registry loads them as the classes: a copy each (its origin and version set), the same type
     p, news = registry.providers()["massive"], registry.publishers()["massive-news"]

@@ -56,6 +56,10 @@ def _call_of(method: str, path: str) -> str | None:
 def _every_request(source: MassiveSource) -> None:
     """Every request its source makes, each kind once (the feed's and the headlines')."""
     source.plan_reach("AAPL", today=DAY)  # daily bars years back, 1-second bars, trades, quotes
+    source.index_reach()  # the other classes' plan probes (0.4.0)
+    source.fx_reach(today=DAY)
+    source.crypto_reach()
+    source.future_reach(today=DAY)  # its snapshot, a contract's trades, session bars years back
     list(source.bar_pages("AAPL", DAY, DAY, "minute"))
     list(source.bar_pages("I:SPX", DAY, DAY, "day", asset="index"))
     list(source.bar_pages("ESZ6", DAY, DAY, "minute", asset="future"))
@@ -90,7 +94,7 @@ def test_its_card_names_every_call_its_client_makes_and_none_it_does_not():
 
 def test_one_sound_card_for_its_feed_and_its_headlines():
     assert APIS == (MASSIVE_REST,) and PLUGIN.apis is APIS and PUBLISHER.apis is APIS
-    assert problems(APIS, today=DAY) == []
+    assert problems(APIS, today=date(2026, 12, 3)) == []
     assert MASSIVE_REST.docs == "https://massive.com/docs" and MASSIVE_REST.base == BASE_URL == "https://api.massive.com"
     assert PLUGIN.signup == KEYS == MASSIVE_REST.link("console")  # where a key is made: the card's console page
     kinds = {x.kind for x in MASSIVE_REST.links}
@@ -101,7 +105,7 @@ def test_one_sound_card_for_its_feed_and_its_headlines():
     assert not [c for c in MASSIVE_REST.calls if c.writes or c.costs]  # it only reads; nothing on it starts a charge
     assert all(a.area in parts for a in MASSIVE_REST.calls)  # each call in a part the card names
     assert all(u.startswith("https://") for u in urls(APIS))
-    assert MASSIVE_REST.verified == "2026-11-11"
+    assert MASSIVE_REST.verified == "2026-12-03"
 
 
 def test_it_asks_nothing_to_say_what_it_learned():

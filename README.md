@@ -4,7 +4,8 @@ Massive (massive.com, formerly Polygon.io) for [Liminal](https://github.com/pcxm
 stocks, indices, currencies, crypto and futures on its REST API, one plan per asset class, with
 1-second and minute bars, reference data (exchanges, listings, trade conditions, market holidays)
 and its headlines (a publisher in this plugin, `massive-news`, read every 30 minutes on the same key
-and limits). Its scan finds the stocks plan from what the key may ask for.
+and limits). Its scan finds every asset class's plan from what the key may ask for (0.4.0: stocks,
+indices, currencies, crypto and futures; 11 to 13 requests a scan, weekly and on Rescan).
 
 A Liminal provider plugin released on its own: a class each on the class contract (plugin API 2.2),
 `MassivePlugin` (its feed, a `FeedPlugin`) and `MassiveHeadlines` (its headlines, a `PublisherPlugin`).
@@ -20,14 +21,16 @@ in every app (`apis`, plugin API 2.2: `src/plugin_integrator_massive/apis.py`, r
 - Documentation: <https://massive.com/docs> (the REST quickstart: <https://massive.com/docs/rest/quickstart>)
 - Request limits: <https://massive.com/knowledge-base/article/what-is-the-request-limit-for-massives-restful-apis>
   (a free plan: 5 requests a minute per asset class; a paid one: none)
-- Pricing: <https://massive.com/pricing> (each asset class a plan of its own)
+- Pricing: <https://massive.com/pricing> (each asset class a plan of its own; currencies and crypto are one,
+  Currencies)
 - Status: <https://massive.com/system>, alerts and incidents at <https://massive-status.com/>
 - Changelog: <https://massive.com/changelog>
 - API keys: <https://massive.com/dashboard/keys>
 
 Used here: the aggregates of stocks, indices (`I:`), currencies (`C:`) and crypto (`X:`), the whole market's day,
-trades, one quote (the plan scan), tickers, exchanges, trade conditions, market holidays, news (the headlines), and
-futures' bars, schedules and products. Not used: options, snapshots, technical indicators, corporate actions,
+trades, one quote and the class probes (the plan scan: I:SPX's index snapshot, X:BTCUSD's newest trade, ES's
+futures snapshot, a contract's trade and its session bars 6 years back), tickers, exchanges, trade conditions, market holidays, news (the headlines), and
+futures' bars, schedules and products. Not used: options, snapshots beyond the plan scan's, technical indicators, corporate actions,
 fundamentals, filings, the economy, alternative and partners' data, the WebSockets and the Flat Files.
 
 ## Settings
@@ -40,7 +43,7 @@ settings (the plugin's `settings` hook), read when the app's settings load:
 | --- | --- |
 | `MASSIVE_API_KEY` | required for any request (your dashboard's API key) |
 | `MASSIVE_TIER` | `free` (default), `starter`, `developer` or `advanced`: your Stocks plan; sets how far back the collector reaches; the scan finds it where you set none |
-| `MASSIVE_TIER_INDICES`, `MASSIVE_TIER_CURRENCIES`, `MASSIVE_TIER_CRYPTO`, `MASSIVE_TIER_FUTURES` | the plan of each other asset class (default `free`); a free class is held to 5 requests a minute |
+| `MASSIVE_TIER_INDICES`, `MASSIVE_TIER_CURRENCIES`, `MASSIVE_TIER_CRYPTO`, `MASSIVE_TIER_FUTURES` | the plan of each other asset class (default `free`), each Massive's own: indices `free`, `starter` (15 minutes delayed) or `advanced` (real time); currencies and crypto `free` or `starter` (real time, all history); futures `free`, `starter` (2 years, 10 minutes delayed), `developer` (5 years, trades) or `advanced` (since 2017, real time). The scan finds each where you set none; a free class is held to 5 requests a minute, a paid one to none |
 | `MASSIVE_RPM` | override the plan's requests a minute (0 = unlimited) |
 | `MASSIVE_BASE_URL` | the API's base URL (default: Massive's own) |
 | `MASSIVE_MAX_REQUESTS_PER_RUN`, `MASSIVE_MAX_REQUESTS_PER_DAY` | hard caps (default 250 / 2000) |
@@ -74,3 +77,22 @@ python -m venv .venv
 
 Tests never send requests (a fake session answers) and never read your key. One test asks every address on the
 API's card, only with `LIMINAL_VENDOR_PAGES=1` set.
+
+## The plan scan
+
+`liminal-charts capabilities massive`, the Rescan button on the Plugins view, each start of the app and the weekly sync
+ask Massive what the key gets, one small request each (the first page, one result) and nothing more once a refusal
+settles a class:
+
+| Class | Requests | Asked | Plan it tells |
+| --- | --- | --- | --- |
+| stocks | 7 | AAPL's daily bars 3, 6, 11 and 21 years back; its 1-second bars, trades and quotes of the last week | `free` to `advanced` |
+| indices | 1 | I:SPX's snapshot (`/v3/snapshot/indices`) | refused or `NOT_ENTITLED`: `free`; `DELAYED`: `starter` (or `advanced` without the exchange agreements); `REAL-TIME`: `advanced` |
+| currencies | 1 | C:EURUSD's daily bars 3 years back | served: `starter`; refused or none: `free` |
+| crypto | 1 | X:BTCUSD's newest trade | served: `starter`; refused: `free` |
+| futures | 1 to 3 | ES's snapshot; the newest trade of the contract it names; session bars of the contract front 6 years back | snapshot refused: `free`; trades refused: `starter`; old bars refused (or none: undecided): `developer`; served: `advanced` |
+
+11 to 13 requests a scan; each goes through its class's window (5 a minute on a free class). A class whose probe fails
+otherwise than by a refusal is left as it was; a 429 or a refused key ends the scan. What it finds is used wherever you
+have not set the class's variable (the Plan rows: "automatic: ... (its scan)"), from the next run of the feed on: its
+window (a paid class has none), how far back it reaches and how fresh its data is.

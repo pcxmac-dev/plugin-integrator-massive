@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.4.0 (2026-12-03)
+
+The scan checks every asset class's plan (the user, 2026-12-03, after changing their Massive subscriptions: "the
+scan check them all"). Until now it probed only the stocks plan (`MASSIVE_TIER`); the indices, currencies, crypto and
+futures plans stayed what the user set, free by default, so a paid class was still held to 5 requests a minute ("future
+limit: 5 requests per 62 s"). Each class now has its probes (`MassiveSource.index_reach`, `fx_reach`, `crypto_reach`,
+`future_reach`, one request each, the first page alone): I:SPX's index snapshot (its `timeframe`, DELAYED or REAL-TIME,
+or a refusal), C:EURUSD's daily bars 3 years back, X:BTCUSD's newest trade, and ES's futures snapshot, a contract's
+trade and session bars 6 years back (each asked only while the plan is still open). 11 to 13 requests a scan with the
+7 stock probes. The scan returns `MASSIVE_TIER_INDICES`, `_CURRENCIES`, `_CRYPTO` and `_FUTURES` beside `MASSIVE_TIER`,
+used wherever the user has not set them (the app's `Scans.apply`, as the stocks plan always was): the next feed run
+builds each class's window from it (none for a paid class), its history and its delays. An index finding of Starter
+names Advanced as alike (Advanced without Massive's exchange agreements answers DELAYED); a futures Developer whose
+old contract answered nothing names Advanced alike too. A class whose probe fails otherwise than by a refusal is left
+undecided (its row says why); a 429 or a refused key ends the scan.
+
+Each class on Massive's own plans (`CLASS_TIERS`, from Massive's pricing and docs, 2026-12-03): indices free, starter,
+advanced; currencies and crypto free, starter (real time, all history: forex since 2009-09-25, crypto since
+2013-11-01); futures free, starter (2 years), developer (5 years), advanced (all since 2017-04-03). Until now every
+class took the stocks tables (futures Starter 5 years, Developer 10, Advanced from 2003). The plan rows offer each
+class's own names; an old name a class has not (indices `developer`, currencies `developer` or `advanced`) still
+loads as its alias (`CLASS_ALIASES`). Delays: futures Starter and Developer 10 minutes (were 8 hours), Advanced real
+time; currencies and crypto Starter real time (were 15 minutes). No index second bars on any plan. A class on the
+stocks plan's name but another plan keeps its own (it was folded into the stocks plan by its name: futures on Advanced
+reached back to 2003 with no window of its own); one on the stocks plan to the letter is still folded, so every class
+free is one window, as before. `PLAN_NOTE` says what the scan asks.
+
+The card (`apis.py`, verified 2026-12-03): the index snapshot, the futures snapshot and futures trades are calls made
+here (the plan scan's), the class plans' prices. Tests: every class's probes on stand-in answers for each plan (a 403
+per class, a delayed class, undecided answers, a failing probe, a 429), the requests a scan costs, that a class found
+paid lifts its 5-a-minute window and reaches back as its plan does (fails when the class probes are undone), and that
+a class plan the user set wins over the scan. Nothing is sent: a stand-in session answers by the request's path.
+
 ## 0.3.1 (2026-11-24)
 
 Headlines no longer skipped after 100 new ones (the review of 2026-11-21, item 26). A read asked for one page of 100
