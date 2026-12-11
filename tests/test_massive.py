@@ -13,12 +13,13 @@ import pytest
 import plugin_integrator_massive as massive
 from liminal_libs import freshness
 from liminal_libs.config import ConfigError, Settings, asset_tier, load_settings
+from liminal_libs.errors import SourceError
 from liminal_libs.models import ETF
 from liminal_libs.sources import build_source, feed_profiles, markets, provider, publishers, rate_window, registry, supports
 from liminal_libs.symbols import resolve
 from plugin_integrator_massive import (ASSETS, CLASS_TIERS, MASSIVE_CLASS_TIERS, PLUGIN, PUBLISHER, TIERS, MassiveHeadlines,
                                     MassivePlugin, MassiveSettings, tier_for)
-from plugin_integrator_massive.client import MassiveClient, MassiveSource, asset_class
+from plugin_integrator_massive.client import MAX_PAGES, MAX_ROWS, MassiveClient, MassiveSource, asset_class
 
 from .conftest import FakeResponse, FakeSession
 
@@ -306,3 +307,126 @@ def test_headlines_past_a_reads_cap_are_kept_as_a_gap_and_read_next(monkeypatch)
     assert (session.calls[3][1]["published_utc.gte"], session.calls[3][1]["published_utc.lte"]) == (
         "2026-10-22T12:00:00Z", "2026-10-24T11:56:00Z")
     assert kv[massive.NEWS_GAP] == ""  # read to its end
+
+
+class _SamePage:
+    """One body for every request. Records each call, and never runs out."""
+
+    def __init__(self, body):
+        self.body = body
+        self.calls: list[tuple] = []
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.calls.append((url, params, headers))
+        return FakeResponse(200, self.body)
+
+
+class _NewCursor:
+    """A new next_url on every call, so the continuation never repeats."""
+
+    def __init__(self, results, link):
+        self.results = results
+        self.link = link
+        self.calls = 0
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.calls += 1
+        return FakeResponse(200, {"results": self.results, "next_url": self.link.format(n=self.calls)})
+
+
+def _paged(session):
+    return MassiveClient("KEY", session=session, sleep=lambda s: None, request_budget=MAX_PAGES * 3)
+
+
+def test_a_repeated_page_stops_and_a_finite_run_keeps_its_rows():
+    """cx-integrators-12: a full page whose next_url does not advance ends after a bounded number of
+    calls, short of the request budget. A finite run of new links returns. A page over MAX_ROWS is
+    refused, a page of exactly MAX_ROWS is kept, and a cursor that never repeats stops at MAX_PAGES.
+    The headlines iterator follows the same bounds."""
+    stuck = "https://api.massive.com/v3/trades/SPCX?cursor=again"
+    session = _SamePage({"results": [{"t": 1}] * MAX_ROWS, "next_url": stuck})
+    client = _paged(session)
+    got: list = []
+    with pytest.raises(SourceError, match="incomplete") as caught:
+        for page in client.pages("/v3/trades/SPCX", {"limit": MAX_ROWS}):
+            got.append(page)
+    assert "next_url" in str(caught.value) and caught.value.status == 0
+    assert len(got) == 1 and len(got[0]) == MAX_ROWS  # the first full page advanced; the repeat is not kept
+    assert len(session.calls) == 2 < MAX_PAGES
+    assert client.requests_made == 2 < client.request_budget
+    assert session.calls[1][0] == stuck
+
+    pages = [
+        {"results": [{"t": 1}], "next_url": "https://api.massive.com/v3/trades/SPCX?cursor=p2"},
+        {"results": [{"t": 2}], "next_url": "https://api.massive.com/v3/trades/SPCX?cursor=p3"},
+        {"results": [{"t": 3}]},
+    ]
+    session = FakeSession([FakeResponse(200, page) for page in pages])
+    client = _paged(session)
+    assert list(client.pages("/v3/trades/SPCX", {"limit": 1})) == [[{"t": 1}], [{"t": 2}], [{"t": 3}]]
+    assert [call[0] for call in session.calls] == [
+        "https://api.massive.com/v3/trades/SPCX",
+        "https://api.massive.com/v3/trades/SPCX?cursor=p2",
+        "https://api.massive.com/v3/trades/SPCX?cursor=p3"]
+
+    fat = {"results": [{"t": 1}] * (MAX_ROWS + 1), "next_url": "https://api.massive.com/v3/trades/SPCX?cursor=more"}
+    session = FakeSession([FakeResponse(200, fat), FakeResponse(200, {"results": [{"t": 2}]})])
+    client = _paged(session)
+    with pytest.raises(SourceError, match="incomplete") as caught:
+        list(client.pages("/v3/trades/SPCX", {"limit": MAX_ROWS}))
+    assert str(MAX_ROWS) in str(caught.value) and len(session.calls) == 1 < client.request_budget
+
+    full = {"results": [{"t": 1}] * MAX_ROWS}
+    session = FakeSession([FakeResponse(200, full)])
+    kept = list(_paged(session).pages("/v3/trades/SPCX", {"limit": MAX_ROWS}))
+    assert len(kept) == 1 and len(kept[0]) == MAX_ROWS and len(session.calls) == 1
+
+    session = _NewCursor([{"t": 1}], "https://api.massive.com/v3/trades/SPCX?cursor=c{n}")
+    client = _paged(session)
+    with pytest.raises(SourceError, match="incomplete") as caught:
+        list(client.pages("/v3/trades/SPCX", {"limit": 1}))
+    assert str(MAX_PAGES) in str(caught.value) and session.calls == MAX_PAGES
+    assert client.requests_made == MAX_PAGES < client.request_budget
+
+    more = "https://api.massive.com/v2/reference/news?cursor=again"
+    session = _SamePage({"results": _headlines(59) * 100, "next_url": more})
+    src = MassiveSource(_paged(session))
+    got = []
+    since = datetime(2026, 10, 24, tzinfo=timezone.utc)
+    with pytest.raises(SourceError, match="incomplete") as caught:
+        for page, _more in src.news_pages(since):
+            got.append(page)
+    assert "next_url" in str(caught.value) and caught.value.status == 0
+    assert len(got) == 1 and len(got[0]) == 100 and got[0][0]["id"] == "n59"
+    assert len(session.calls) == 2 < MAX_PAGES
+    assert src.requests_made == 2 < src.client.request_budget
+    assert session.calls[1][0] == more
+
+    session = FakeSession([
+        FakeResponse(200, {"results": _headlines(59, 58), "next_url": "https://api.massive.com/v2/reference/news?cursor=2"}),
+        FakeResponse(200, {"results": _headlines(57), "next_url": "https://api.massive.com/v2/reference/news?cursor=3"}),
+        FakeResponse(200, {"results": _headlines(55)}),
+    ])
+    src = MassiveSource(_paged(session))
+    followed = list(src.news_pages(since))
+    assert [[row["id"] for row in page] for page, _more in followed] == [["n59", "n58"], ["n57"], ["n55"]]
+    assert [flag for _page, flag in followed] == [True, True, False]
+    assert [call[0] for call in session.calls] == [
+        "https://api.massive.com/v2/reference/news",
+        "https://api.massive.com/v2/reference/news?cursor=2",
+        "https://api.massive.com/v2/reference/news?cursor=3"]
+
+    fat = {"results": [{"id": "x"}] * (MAX_ROWS + 1),
+           "next_url": "https://api.massive.com/v2/reference/news?cursor=more"}
+    session = FakeSession([FakeResponse(200, fat), FakeResponse(200, {"results": _headlines(1)})])
+    src = MassiveSource(_paged(session))
+    with pytest.raises(SourceError, match="incomplete") as caught:
+        list(src.news_pages(since))
+    assert str(MAX_ROWS) in str(caught.value) and len(session.calls) == 1 < src.client.request_budget
+
+    session = _NewCursor([{"id": "x"}], "https://api.massive.com/v2/reference/news?cursor=c{n}")
+    src = MassiveSource(_paged(session))
+    with pytest.raises(SourceError, match="incomplete") as caught:
+        list(src.news_pages(since))
+    assert str(MAX_PAGES) in str(caught.value) and session.calls == MAX_PAGES
+    assert src.requests_made == MAX_PAGES < src.client.request_budget

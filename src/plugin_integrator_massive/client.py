@@ -19,7 +19,48 @@ from liminal_libs.sources.http import HttpClient
 
 TIMESPANS = ("second", "minute", "hour", "day", "week", "month", "quarter", "year")
 PAGE_LIMIT = 50000
+# One query's pages, and the rows kept from one page, apart from the run's request budget. A year of
+# one stock's 1-second bars is about 118 pages of PAGE_LIMIT (a session is 6.5 hours); ten years, the
+# developer plan's stock history, is about 1,180. Minute bars since 2003-09-10 are about 50 pages.
+# 2000 covers that ten-year pull and still stops a next_url that keeps changing, short of an uncapped
+# run. A repeated next_url stops on the second call. One page holds at most PAGE_LIMIT rows; a larger
+# page is not kept.
+MAX_PAGES = 2000
+MAX_ROWS = PAGE_LIMIT
 BASE_URL = "https://api.massive.com"
+
+
+def _stop(path: str, fetched: int, max_pages: int | None) -> None:
+    """Refuse another page once this query is past its ceiling. The first page is always asked for.
+    `max_pages` is the caller's own expected length (listings, futures products). MAX_PAGES applies
+    even when the caller set none, and it is not the run's request budget."""
+    if not fetched:
+        return
+    if max_pages is not None and fetched >= max_pages:
+        raise SourceError(0, f"{path}: more than {max_pages} pages; stopped (the list is longer than expected)")
+    if fetched >= MAX_PAGES:
+        raise SourceError(0, f"Massive pages at {path} stopped at {MAX_PAGES}; the result is incomplete")
+
+
+def _page_rows(path: str, data: dict):
+    """The page's results. More than MAX_ROWS is an incomplete result and is not kept."""
+    rows = data.get("results") or []
+    if isinstance(rows, list) and len(rows) > MAX_ROWS:
+        raise SourceError(0, f"Massive rows at {path} stopped at {MAX_ROWS}; the result is incomplete")
+    return rows
+
+
+def _follow(path: str, nxt, seen: set[str]) -> str | None:
+    """The next_url to follow, or None when this page is the last. A link already seen, or one that
+    is not text, is an incomplete result: the same page would be fetched again."""
+    if not nxt:
+        return None
+    if not isinstance(nxt, str):
+        raise SourceError(0, f"Massive next_url at {path} is not a string; the result is incomplete")
+    if nxt in seen:
+        raise SourceError(0, f"Massive next_url at {path} repeated; the result is incomplete")
+    seen.add(nxt)
+    return nxt
 
 
 class MassiveClient(HttpClient):
@@ -35,17 +76,24 @@ class MassiveClient(HttpClient):
         self.class_of = asset_class
 
     def pages(self, path: str, params: dict[str, Any] | None = None, max_pages: int | None = None) -> Iterator[list[dict]]:
-        """Yield each page of results, following next_url links. With `max_pages`, a list longer than
-        expected stops with an error instead of spending the run's requests on it."""
-        data = self.get(path, params)
-        yield data.get("results") or []
-        n = 1
-        while data.get("next_url"):
-            if max_pages is not None and n >= max_pages:
-                raise SourceError(0, f"{path}: more than {max_pages} pages; stopped (the list is longer than expected)")
-            data = self.get(data["next_url"])
-            n += 1
-            yield data.get("results") or []
+        """Yield each page of results, following next_url links.
+
+        A next_url already followed, more pages than MAX_PAGES, or a page of more than MAX_ROWS rows
+        is an incomplete result. Those bounds are not the request budget: a repeated link is the same
+        page again, and it stops here instead of spending the run's cap on it. With `max_pages`, a
+        list longer than expected still stops before that."""
+        seen: set[str] = set()
+        url: str | None = path
+        query = params
+        fetched = 0
+        while url:
+            _stop(path, fetched, max_pages)
+            data = self.get(url, query)
+            fetched += 1
+            query = None
+            rows = _page_rows(path, data)
+            url = _follow(path, data.get("next_url"), seen)
+            yield rows
 
 
 class MassiveSource(DataSource):
@@ -332,19 +380,26 @@ class MassiveSource(DataSource):
         """Headlines published in [since, until], newest first, a page at a time with whether another follows: its
         next_url is followed (on the API host alone, as the bar pages' are) only when the next page is asked for,
         so a reader that stops asks for nothing more (the review of 2026-11-21, item 26: one page of 100 and the
-        rest of a busy half hour was skipped)."""
+        rest of a busy half hour was skipped). A next_url already followed, more pages than MAX_PAGES, or a page
+        of more than MAX_ROWS rows is an incomplete result, on the same bounds as the bar pages."""
         params: dict[str, Any] = {"order": "desc", "sort": "published_utc", "limit": limit}
         if since:
             params["published_utc.gte"] = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if until:
             params["published_utc.lte"] = until.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        data = self.client.get("/v2/reference/news", params)
-        while True:
-            following = data.get("next_url")
-            yield _news_rows(data.get("results") or []), bool(following)
-            if not following:
-                return
-            data = self.client.get(following)
+        path = "/v2/reference/news"
+        seen: set[str] = set()
+        url: str | None = path
+        query: dict | None = params
+        fetched = 0
+        while url:
+            _stop(path, fetched, None)
+            data = self.client.get(url, query)
+            fetched += 1
+            query = None
+            rows = _page_rows(path, data)
+            url = _follow(path, data.get("next_url"), seen)
+            yield _news_rows(rows), bool(url)
 
     def listings(self, exchange: str) -> list[dict]:
         params = {"market": "stocks", "exchange": exchange.upper(), "active": "true", "limit": 1000, "order": "asc",
